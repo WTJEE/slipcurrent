@@ -1,5 +1,5 @@
-//! The living background: hills of light made of thousands of fine points, a cloud of
-//! sparks above them, and the waves at the bottom of the window.
+//! The living background: hills of light made of thousands of fine points, a marble
+//! head made of points above them, and the waves at the bottom of the window.
 //!
 //! Every point adds its light to one plane of brightness at the full resolution of
 //! the screen, placed between pixels so that it glides instead of jumping. One table
@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 const COLS: usize = 300;
 const ROWS: usize = 120;
-const SPARKS: usize = 22_000;
-const CORE: usize = 1700;
+/// Points of the head: place, direction of the surface, weight. Made by `tools/head`.
+static HEAD: &[u8] = include_bytes!("../../assets/head.bin");
 /// How far the fibres around the lens may reach, in radii of the lens.
 pub const HALO: f32 = 1.34;
 /// Steps of brightness that can be told apart.
@@ -26,7 +26,7 @@ const MOST: f32 = 1_700_000.0;
 /// Where the background is shown.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Place {
-    /// Behind the greeting, with the cloud.
+    /// Behind the greeting, with the head.
     Hero,
     /// Lists stay on a plain ground.
     Quiet,
@@ -45,20 +45,25 @@ pub struct Room {
     pub w: f32,
     pub h: f32,
     pub scale: f32,
-    /// Middle of the cloud from the left, and the height it may fill.
-    pub cloud: (f32, f32),
+    /// Middle of the head from the left, and the height it may fill.
+    pub head: (f32, f32),
 }
 
-struct Spark {
+struct Grain {
     at: [f32; 3],
+    /// Which way the surface faces here.
+    out: [f32; 3],
     light: f32,
-    big: bool,
-    /// Its own moment to twinkle.
+    /// Its own moment, 0..1.
     beat: f32,
+    /// Leaves the surface now and then and floats away.
+    loose: bool,
 }
 
 pub struct Waves {
-    sparks: Vec<Spark>,
+    head: Vec<Grain>,
+    /// Where its points are now, kept to save memory traffic.
+    grains: Vec<(f32, f32, f32)>,
     time: f32,
     /// How loud the bass is, following the music softly.
     shake: f32,
@@ -154,23 +159,22 @@ impl Waves {
             seed ^= seed << 5;
             (seed >> 8) as f32 / (1u32 << 24) as f32
         };
-        let mut sparks = Vec::with_capacity(SPARKS + CORE);
-        for i in 0..SPARKS + CORE {
-            let at = if i >= SPARKS {
-                let mut loose = || (random() + random() + random() - 1.5) * 0.17;
-                [loose(), loose(), loose()]
-            } else {
-                // Evenly over a sphere; the folds come from the movement.
-                let (y, turn) = (1.0 - 2.0 * (i as f32 + 0.5) / SPARKS as f32, i as f32 * 2.399_963);
-                let r = (1.0 - y * y).sqrt();
-                [r * turn.sin(), y, r * turn.cos()]
-            };
-            let b = random();
-            sparks.push(Spark { at, light: 0.30 + 0.70 * b * b, big: random() > 0.965, beat: random() * TAU });
-        }
+        let head = HEAD
+            .as_chunks::<10>()
+            .0
+            .iter()
+            .map(|b| Grain {
+                at: std::array::from_fn(|i| i16::from_le_bytes([b[i * 2], b[i * 2 + 1]]) as f32 / 16_000.0),
+                out: std::array::from_fn(|i| b[6 + i] as i8 as f32 / 127.0),
+                light: b[9] as f32 / 255.0,
+                beat: random(),
+                loose: random() > 0.975,
+            })
+            .collect();
         let fibres = (0..900).map(|_| (random(), random())).collect();
         Self {
-            sparks,
+            head,
+            grains: vec![],
             time: 20.0,
             shake: 0.0,
             swell: 0.0,
@@ -261,14 +265,14 @@ impl Waves {
 
         let (top, high) = match place {
             Place::Stage => (room.h * 0.46, room.h * 0.54),
-            _ => (0.0, (room.cloud.1 + 70.0).min(room.h)),
+            _ => (0.0, (room.head.1 + 70.0).min(room.h)),
         };
         let k = room.scale * (MOST / (room.w * high * room.scale * room.scale).max(1.0)).sqrt().min(1.0);
         let area = (((room.w * k).round() as usize).max(8), ((high * k).round() as usize).max(8));
         self.plane.resize(area.0 * area.1, 0);
         self.hills(area, k, high);
-        if place == Place::Hero && room.cloud.1 > 60.0 {
-            self.cloud(area, k);
+        if place == Place::Hero && room.head.1 > 60.0 {
+            self.head(area, k);
         }
         let img = develop(&mut self.plane, area, &self.ink);
         let bounds = Bounds::new(point(px(0.0), px(top)), size(px(room.w), px(high)));
@@ -307,6 +311,9 @@ impl Waves {
         let horizon = h * if stage { 0.26 } else { 0.52 } + self.lean.1[1] * 5.0 * k;
         let turn = self.lean.1[0] * 14.0 * k;
         let light = (if stage { 330.0 } else { 430.0 }) * rise * (k * k * (high * self.room.w) / 620_000.0).clamp(0.7, 2.2);
+        // The waves keep clear of the face.
+        let (face, broad) = (self.room.head.0 * k, self.room.head.1.max(1.0) * k * 0.30);
+        let aside = |x: f32| 0.10 + 0.90 * smooth(((x - face).abs() / broad - 0.75) / 0.9);
         for r in 0..ROWS {
             let d = r as f32 / (ROWS - 1) as f32;
             // Rows lie closer together near the viewer, and drift slowly towards them.
@@ -329,7 +336,7 @@ impl Waves {
                 let crest = smooth((y + 0.55) * 0.75);
                 let side = smooth(0.5 + slope * 0.75);
                 let near = 1.0 - smooth((v - 0.62) / 0.38);
-                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10)) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) };
+                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10)) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) * aside(sx) };
                 if lum > 1.0 {
                     add(&mut self.plane, area, sx, sy, lum * 1.5);
                 }
@@ -337,52 +344,55 @@ impl Waves {
         }
     }
 
-    /// A cloud of sparks, flowing and folding like cloth around a bright heart.
-    fn cloud(&mut self, area: (usize, usize), k: f32) {
-        let (cx, r) = (self.room.cloud.0 * k, self.room.cloud.1 * 0.30 * k * (0.92 + 0.10 * self.shake));
-        let cy = self.room.cloud.1 * 0.47 * k + (self.time * 0.6).sin() * 3.0 * k;
-        let t = self.time;
-        let (ys, yc) = (t * 0.14 + self.lean.1[0] * 0.6).sin_cos();
-        let (ts, tc) = (0.35 + self.lean.1[1] * 0.3).sin_cos();
-        let rise = smooth(self.rise);
-        let bright = 1.0 + 0.8 * self.shake;
-        let deep = 0.21 + 0.10 * self.shake;
-
-        // A soft glow behind it all.
-        let reach = r * 1.9;
-        let (x0, x1) = ((cx - reach).max(0.0) as usize, ((cx + reach) as usize).min(area.0));
-        for y in (cy - reach).max(0.0) as usize..((cy + reach) as usize).min(area.1) {
-            let dy = (y as f32 - cy) / reach;
-            for x in x0..x1 {
-                let dx = (x as f32 - cx) / reach;
-                let d = 1.0 - (dx * dx + dy * dy);
-                if d > 0.0 {
-                    self.plane[y * area.0 + x] += (d * d * d * 120.0 * rise * bright) as u16;
+    /// A head of fine dust that light shines through: both sides are seen at once, and it is
+    /// brightest where the surface turns away. It comes together when it appears, sways
+    /// slowly, follows the pointer, and trembles where the bass runs through it.
+    fn head(&mut self, area: (usize, usize), k: f32) {
+        let (cx, tall) = (self.room.head.0 * k, self.room.head.1 * k);
+        // The cut of the neck ends just above the tiles.
+        let (cy, r, t) = (tall * 0.437 + 16.0 * k, tall * 0.365, self.time);
+        // Never far from facing the viewer.
+        let (ys, yc) = (0.08 + 0.20 * (t * 0.24).sin() + self.lean.1[0] * 0.26).sin_cos();
+        let (ts, tc) = (0.09 + 0.04 * (t * 0.31).sin() + self.lean.1[1] * 0.12).sin_cos();
+        let (rise, away) = (smooth(self.rise), (1.0 - smooth(self.rise)).powi(2));
+        let shake = self.shake;
+        // A small head needs fewer points. They are in random order, so any first part will do.
+        let share = (tall / 480.0).powf(1.3).clamp(0.40, 1.0);
+        let count = (self.head.len() as f32 * share) as usize;
+        let level = 255.0 * (1.0 + 0.35 * shake) * rise;
+        let mut grains = std::mem::take(&mut self.grains);
+        self.head[..count]
+            .par_iter()
+            .with_min_len(12_000)
+            .map(|g| {
+                let ([x, y, z], [nx, ny, nz]) = (g.at, g.out);
+                // Rings run down from the crown with the bass.
+                let turn = (y * 7.0 + t * 4.2 + x * 1.5) * (1.0 / TAU);
+                let turn = (turn - turn.floor()) * 2.0;
+                let ring = (4.0 * turn * (1.0 - turn)).max(0.0);
+                let mut push = 0.035 * shake * ring * ring * (0.4 + 0.6 * g.beat) + away * (0.25 + 1.3 * g.beat);
+                let mut light = g.light;
+                let mut lift = 0.0;
+                if g.loose {
+                    let life = (t * 0.11 + g.beat).fract();
+                    push += life * (0.12 + 0.5 * shake);
+                    lift = life * life * 0.20;
+                    light *= 1.6 * (1.0 - life);
                 }
-            }
-        }
+                let (x, y, z) = (x + nx * push, y + ny * push + lift, z + nz * push);
+                let (x, z, nz) = (x * yc + z * ys, z * yc - x * ys, nz * yc - nx * ys);
+                let (y, z, nz) = (y * tc - z * ts, z * tc + y * ts, nz * tc + ny * ts);
+                let p = 4.6 / (4.6 - z);
+                let edge = (1.0 - nz.abs()).max(0.0);
+                let shine = (if nz > 0.0 { 0.90 } else { 0.30 }) * (0.80 + 0.55 * edge * edge);
+                (cx + x * p * r, cy - y * p * r, light * shine * level)
+            })
+            .collect_into_vec(&mut grains);
 
-        for (i, s) in self.sparks.iter().enumerate() {
-            let [mut x, mut y, mut z] = s.at;
-            let mut edge = 1.0;
-            if i < SPARKS {
-                // Two slow swells push the surface in and out, a third one shears it.
-                let a = (x * 2.3 + t * 0.50 + 1.3 * (y * 1.7 - t * 0.31).sin()).sin();
-                let b = (y * 3.1 - t * 0.43 + 1.5 * (z * 1.9 + t * 0.27).cos()).sin();
-                let c = (z * 2.7 + t * 0.37 + a * 0.8).sin();
-                let push = 1.0 + deep * (a * 0.8 + b * 0.7);
-                (x, y, z) = (x * push + 0.20 * c, y * push + 0.13 * a, z * push + 0.20 * b);
-                edge = 0.55 + 0.45 * (a * b).abs();
-            }
-            let (x, z) = (x * yc + z * ys, z * yc - x * ys);
-            let (y, z) = (y * tc - z * ts, z * tc + y * ts);
-            let p = 3.8 / (3.8 - z);
-            let depth = smooth((z + 1.4) / 2.4);
-            let twinkle = 0.75 + 0.25 * (t * 1.7 + s.beat).sin();
-            let v = s.light * edge * (0.16 + 0.84 * depth) * twinkle * rise * bright * if i >= SPARKS { 620.0 } else { 700.0 };
-            let (x, y) = (cx + x * p * r, cy - y * p * r);
-            if s.big && depth > 0.35 { add_big(&mut self.plane, area, x, y, v * 1.7) } else { add(&mut self.plane, area, x, y, v) }
+        for (i, &(x, y, v)) in grains.iter().enumerate() {
+            if i % 120 == 0 { add_big(&mut self.plane, area, x, y, v * 2.0) } else { add(&mut self.plane, area, x, y, v) }
         }
+        self.grains = grains;
     }
 
     /// The carpet of waves that fills the player bar. It lies still while nothing plays.
@@ -546,7 +556,7 @@ pub fn tones(h1: f32, h2: f32, s: f32) -> Tones {
 mod tests {
     use super::*;
 
-    const ROOM: Room = Room { w: 1320.0, h: 840.0, scale: 1.0, cloud: (900.0, 300.0) };
+    const ROOM: Room = Room { w: 1320.0, h: 840.0, scale: 1.0, head: (900.0, 330.0) };
 
     #[test]
     fn silence_and_lists_cost_nothing() {

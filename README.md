@@ -49,7 +49,7 @@ No player can improve on a lossless file. What it can do is leave it untouched, 
 
 Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type.
 
-A cloud of light flows and folds on the Home page and swells with the bass. Waves of the same points fill the player bar, and a ring of light surrounds the cover in the full player. They are blue, or take the colours of the cover if you choose so in Settings. They rest when the music does, and you can turn them off in Settings.
+A see-through head made of 90,000 points of light sways on the Home page and trembles with the bass. Waves of the same points fill the player bar, and a ring of light surrounds the cover in the full player. They are blue, or take the colours of the cover if you choose so in Settings. They rest when the music does, and you can turn them off in Settings.
 
 | Key | Action |
 | --- | --- |
@@ -74,6 +74,7 @@ Run the tests with `cargo test --release`. Add `-- --include-ignored` to include
 
 ## Credits
 
+- The head is made from [Marble Bust 01](https://polyhaven.com/a/marble_bust_01) by Rico Cilliers, Poly Haven (CC0). `tools/head` holds the scripts that turn it into points.
 - Text input in `src/ui/input.rs` is based on GPUI's `input` example, by Zed Industries ([Apache-2.0](licenses/GPUI-LICENSE-APACHE.txt)).
 - The interface uses [Inter](https://github.com/rsms/inter), cut to static weights ([SIL Open Font License](assets/fonts/Inter-LICENSE.txt)).
 - The albums in the screenshots are made up.
