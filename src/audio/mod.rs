@@ -1,0 +1,807 @@
+//! Playback engine: one thread decodes, one feeds the sound card.
+
+pub mod decode;
+pub mod dsp;
+pub mod output;
+
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use decode::{Decoder, Request, SourceInfo};
+use dsp::{Chain, DspSettings, Quantizer, Sample};
+use output::Output;
+use parking_lot::Mutex;
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters, WindowFunction};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct OutputSettings {
+    pub device: Option<String>,
+    pub exclusive: bool,
+    pub upsample: bool,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self { device: None, exclusive: true, upsample: false }
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    /// This track is now audible.
+    Started(u64),
+    /// Everything queued has been played.
+    Finished,
+    Failed(u64, String),
+    Notice(String),
+}
+
+/// What the signal goes through right now, for the "signal path" display.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub token: u64,
+    pub position: f64,
+    pub playing: bool,
+    pub buffering: bool,
+    pub source: SourceInfo,
+    pub path: Option<SignalPath>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalPath {
+    pub device: String,
+    pub exclusive: bool,
+    pub rate: u32,
+    pub bits: String,
+    pub resampled: bool,
+    pub processed: bool,
+    pub bit_perfect: bool,
+}
+
+enum Cmd {
+    Play(Request, Arc<AtomicBool>, u64),
+    SetNext(Option<Request>),
+    Seek(f64, u64),
+    Stop(u64),
+}
+
+enum Msg {
+    Audio { generation: u64, token: u64, start: f64, info: SourceInfo, gain: (Option<f64>, Option<f64>), data: Vec<f64> },
+    End { generation: u64 },
+}
+
+impl Msg {
+    fn generation(&self) -> u64 {
+        match self {
+            Msg::Audio { generation, .. } | Msg::End { generation } => *generation,
+        }
+    }
+}
+
+struct Shared {
+    generation: AtomicU64,
+    playing: AtomicBool,
+    dsp: Mutex<(u64, DspSettings)>,
+    out: Mutex<(u64, OutputSettings)>,
+    status: Mutex<Status>,
+    /// Most recent mono samples, for the visualiser.
+    scope: Mutex<VecDeque<f32>>,
+}
+
+pub struct Engine {
+    cmd: Sender<Cmd>,
+    shared: Arc<Shared>,
+    cancel: Mutex<Arc<AtomicBool>>,
+    pub events: Receiver<Event>,
+}
+
+const BLOCKS: usize = 48;
+const SCOPE: usize = 2048;
+
+impl Engine {
+    pub fn new(dsp: DspSettings, out: OutputSettings) -> Self {
+        let (cmd, cmd_rx) = unbounded();
+        let (msg_tx, msg_rx) = bounded(BLOCKS);
+        let (ev_tx, events) = unbounded();
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(0),
+            playing: AtomicBool::new(false),
+            dsp: Mutex::new((0, dsp)),
+            out: Mutex::new((0, out)),
+            status: Default::default(),
+            scope: Default::default(),
+        });
+        let (s, e) = (shared.clone(), ev_tx.clone());
+        std::thread::Builder::new()
+            .name("decode".into())
+            .spawn(move || decode_loop(cmd_rx, msg_tx, s, e))
+            .expect("thread");
+        let s = shared.clone();
+        std::thread::Builder::new()
+            .name("render".into())
+            .spawn(move || Renderer::new(msg_rx, s, ev_tx).run())
+            .expect("thread");
+        Self { cmd, shared, cancel: Default::default(), events }
+    }
+
+    fn bump(&self) -> u64 {
+        self.shared.generation.fetch_add(1, SeqCst) + 1
+    }
+
+    pub fn play(&self, req: Request) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Unblocks a decoder that is still waiting for the network.
+        std::mem::replace(&mut *self.cancel.lock(), cancel.clone()).store(true, SeqCst);
+        let g = self.bump();
+        {
+            let mut st = self.shared.status.lock();
+            st.token = req.token;
+            st.position = req.start;
+            st.buffering = true;
+        }
+        self.shared.playing.store(true, SeqCst);
+        let _ = self.cmd.send(Cmd::Play(req, cancel, g));
+    }
+
+    /// Queued behind the current track and joined to it without a gap.
+    pub fn set_next(&self, req: Option<Request>) {
+        let _ = self.cmd.send(Cmd::SetNext(req));
+    }
+
+    pub fn seek(&self, secs: f64) {
+        let g = self.bump();
+        self.shared.status.lock().position = secs;
+        let _ = self.cmd.send(Cmd::Seek(secs, g));
+    }
+
+    pub fn stop(&self) {
+        self.cancel.lock().store(true, SeqCst);
+        self.shared.playing.store(false, SeqCst);
+        self.shared.status.lock().buffering = false;
+        let g = self.bump();
+        let _ = self.cmd.send(Cmd::Stop(g));
+    }
+
+    pub fn set_playing(&self, on: bool) {
+        self.shared.playing.store(on, SeqCst);
+    }
+
+    pub fn set_dsp(&self, s: DspSettings) {
+        let mut d = self.shared.dsp.lock();
+        d.0 += 1;
+        d.1 = s;
+    }
+
+    pub fn set_output(&self, s: OutputSettings) {
+        let mut o = self.shared.out.lock();
+        o.0 += 1;
+        o.1 = s;
+    }
+
+    pub fn status(&self) -> Status {
+        let mut s = self.shared.status.lock().clone();
+        s.playing = self.shared.playing.load(SeqCst);
+        s
+    }
+
+    pub fn scope(&self) -> Vec<f32> {
+        self.shared.scope.lock().iter().copied().collect()
+    }
+}
+
+struct Playing {
+    req: Request,
+    dec: Decoder,
+}
+
+fn decode_loop(cmd: Receiver<Cmd>, out: Sender<Msg>, shared: Arc<Shared>, ev: Sender<Event>) {
+    let mut cur: Option<Playing> = None;
+    let mut next: Option<Request> = None;
+    let mut generation = 0;
+    let mut cancel = Arc::new(AtomicBool::new(false));
+    // A finished track is remembered so that it can still be seeked while its tail plays.
+    let mut last: Option<Request> = None;
+    let mut ended = false;
+
+    let open = |req: Request, cancel: &Arc<AtomicBool>| -> Option<Playing> {
+        let r = Decoder::open(&req.input, cancel.clone()).and_then(|mut dec| {
+            if req.start > 0.0 {
+                dec.seek(req.start)?;
+            }
+            Ok(dec)
+        });
+        match r {
+            Ok(dec) => Some(Playing { req, dec }),
+            Err(e) => {
+                if !cancel.load(SeqCst) {
+                    let _ = ev.send(Event::Failed(req.token, e.to_string()));
+                }
+                None
+            }
+        }
+    };
+
+    loop {
+        let c = if cur.is_some() {
+            cmd.try_recv().ok()
+        } else {
+            match cmd.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        };
+        match c {
+            Some(Cmd::Play(req, c, g)) => {
+                (generation, cancel, next) = (g, c, None);
+                last = Some(req.clone());
+                cur = None;
+                ended = false;
+                if g == shared.generation.load(SeqCst) {
+                    cur = open(req, &cancel);
+                }
+            }
+            Some(Cmd::SetNext(n)) => {
+                next = n;
+                // Arrived after the current track had been decoded: continue seamlessly.
+                if ended && let Some(n) = next.take() {
+                    last = Some(n.clone());
+                    cur = open(n, &cancel);
+                    ended = false;
+                }
+            }
+            Some(Cmd::Seek(secs, g)) => {
+                generation = g;
+                // The decoder may already be ahead, on a track that is not audible yet.
+                let audible = shared.status.lock().token;
+                match &mut cur {
+                    Some(p) if p.req.token == audible => {
+                        if let Err(e) = p.dec.seek(secs) {
+                            let _ = ev.send(Event::Notice(e.to_string()));
+                        }
+                    }
+                    _ => {
+                        if let Some(mut r) = last.clone().filter(|r| r.token == audible) {
+                            if let Some(p) = cur.take() {
+                                next = Some(p.req);
+                            }
+                            r.start = secs;
+                            cur = open(r, &cancel);
+                            ended = false;
+                        }
+                    }
+                }
+            }
+            Some(Cmd::Stop(g)) => {
+                generation = g;
+                (cur, next, last) = (None, None, None);
+                ended = false;
+            }
+            None => {}
+        }
+
+        let Some(p) = &mut cur else { continue };
+        let mut data = vec![];
+        let msg = match p.dec.next(&mut data) {
+            Ok(Some(start)) => Msg::Audio {
+                generation,
+                token: p.req.token,
+                start,
+                info: p.dec.info.clone(),
+                gain: (p.req.gain_db, p.req.peak),
+                data,
+            },
+            r => {
+                if let Err(e) = r
+                    && !cancel.load(SeqCst)
+                {
+                    let _ = ev.send(Event::Notice(format!("Przerwany odczyt utworu: {e}")));
+                }
+                match next.take() {
+                    Some(n) => {
+                        last = Some(p.req.clone());
+                        cur = open(n, &cancel);
+                        if cur.is_some() {
+                            continue;
+                        }
+                    }
+                    None => {
+                        last = Some(p.req.clone());
+                        cur = None;
+                    }
+                }
+                ended = true;
+                Msg::End { generation }
+            }
+        };
+        // Wait for room, but stay responsive to commands.
+        let mut msg = Some(msg);
+        while let Some(m) = msg.take() {
+            if let Err(e) = out.send_timeout(m, Duration::from_millis(20)) {
+                if e.is_disconnected() {
+                    return;
+                }
+                if shared.generation.load(SeqCst) == generation && cmd.is_empty() {
+                    msg = Some(e.into_inner());
+                } else if shared.generation.load(SeqCst) == generation {
+                    // Only a SetNext can be pending without a new generation.
+                    if let Ok(Cmd::SetNext(n)) = cmd.try_recv() {
+                        next = n;
+                    }
+                    msg = Some(e.into_inner());
+                }
+            }
+        }
+    }
+}
+
+/// Sinc resampler with its delay removed from the beginning of the stream.
+struct Src {
+    inner: Async<f64>,
+    pending: Vec<f64>,
+    trim: usize,
+}
+
+const CHUNK: usize = 1024;
+
+impl Src {
+    fn new(from: u32, to: u32) -> Result<Self> {
+        let p = SincInterpolationParameters::new(256, WindowFunction::BlackmanHarris2);
+        let inner = Async::new_sinc(to as f64 / from as f64, 1.0, &p, CHUNK, 2, FixedAsync::Input)?;
+        Ok(Self { trim: inner.output_delay(), inner, pending: vec![] })
+    }
+
+    fn push(&mut self, data: &[f64], out: &mut Vec<f64>) -> Result<()> {
+        self.pending.extend_from_slice(data);
+        let mut used = 0;
+        while self.pending.len() - used >= CHUNK * 2 {
+            let a = InterleavedSlice::new(&self.pending[used..used + CHUNK * 2], 2, CHUNK)?;
+            let r = self.inner.process(&a, None)?.take_data();
+            let cut = (self.trim * 2).min(r.len());
+            self.trim -= cut / 2;
+            out.extend_from_slice(&r[cut..]);
+            used += CHUNK * 2;
+        }
+        self.pending.drain(..used);
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<f64>) -> Result<()> {
+        let pad = CHUNK * 2 - self.pending.len() % (CHUNK * 2);
+        self.push(&vec![0.0; pad], out)
+    }
+}
+
+struct Segment {
+    token: u64,
+    start: f64,
+    frames: usize,
+    info: SourceInfo,
+}
+
+struct Renderer {
+    rx: Receiver<Msg>,
+    shared: Arc<Shared>,
+    ev: Sender<Event>,
+    out: Option<Output>,
+    running: bool,
+    chain: Chain,
+    src: Option<Src>,
+    src_rate: u32,
+    quant: Quantizer,
+    ready: VecDeque<f64>,
+    segments: VecDeque<Segment>,
+    generation: u64,
+    announced: u64,
+    dsp_seen: u64,
+    out_seen: u64,
+    held: Option<Msg>,
+    ended: bool,
+    gain: (Option<f64>, Option<f64>),
+    retry_at: Instant,
+}
+
+impl Renderer {
+    fn new(rx: Receiver<Msg>, shared: Arc<Shared>, ev: Sender<Event>) -> Self {
+        let dsp = shared.dsp.lock().1.clone();
+        Self {
+            rx,
+            shared,
+            ev,
+            out: None,
+            running: false,
+            chain: Chain::new(48_000, dsp),
+            src: None,
+            src_rate: 0,
+            quant: Quantizer::new(),
+            ready: VecDeque::new(),
+            segments: VecDeque::new(),
+            generation: 0,
+            announced: 0,
+            dsp_seen: 0,
+            out_seen: 0,
+            held: None,
+            ended: false,
+            gain: (None, None),
+            retry_at: Instant::now(),
+        }
+    }
+
+    fn run(mut self) {
+        let _ = wasapi::initialize_mta();
+        pro_audio_priority();
+        let mut idle_since = Instant::now();
+        loop {
+            self.sync_generation();
+            self.sync_settings();
+            let playing = self.shared.playing.load(SeqCst);
+            if !playing && (!self.running || self.chain.faded_out()) {
+                self.halt();
+                // Give the device back to other programs after a short pause.
+                if idle_since.elapsed() > Duration::from_secs(4) {
+                    self.out = None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            idle_since = Instant::now();
+            if playing && self.chain.faded_out() {
+                self.chain.restart_fade();
+            }
+            self.chain.fade_target = if playing { 1.0 } else { 0.0 };
+            if let Err(e) = self.step() {
+                // Unplugged or taken over: reopen on whatever is available now.
+                self.out = None;
+                self.running = false;
+                if self.retry_at.elapsed() > Duration::from_secs(5) {
+                    let _ = self.ev.send(Event::Notice(format!("Urządzenie audio: {e}")));
+                }
+                self.retry_at = Instant::now();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    }
+
+    fn halt(&mut self) {
+        if self.running {
+            if let Some(o) = &self.out {
+                o.stop();
+            }
+            self.running = false;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ready.clear();
+        self.segments.clear();
+        self.ended = false;
+        self.src = None;
+        self.src_rate = 0;
+    }
+
+    fn sync_generation(&mut self) {
+        let g = self.shared.generation.load(SeqCst);
+        if g != self.generation {
+            self.generation = g;
+            self.clear();
+            self.announced = 0;
+            self.chain.restart_fade();
+            if self.held.as_ref().is_some_and(|m| m.generation() != g) {
+                self.held = None;
+            }
+        }
+        // Drop stale audio even while paused so the decoder is never stuck behind it.
+        while self.held.is_none() {
+            match self.rx.try_recv() {
+                Ok(m) if m.generation() == g => self.held = Some(m),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn sync_settings(&mut self) {
+        let (n, dsp) = { let d = self.shared.dsp.lock(); (d.0, d.1.clone()) };
+        if n != self.dsp_seen {
+            self.dsp_seen = n;
+            self.chain.configure(dsp);
+            self.publish_path();
+        }
+        let n = self.shared.out.lock().0;
+        if n != self.out_seen {
+            self.out_seen = n;
+            self.halt();
+            self.out = None;
+        }
+    }
+
+    fn open_for(&mut self, rate: u32) -> Result<()> {
+        self.halt();
+        self.out = None;
+        let cfg = self.shared.out.lock().1.clone();
+        let (out, why) = Output::open(cfg.device.as_deref(), rate, cfg.exclusive, cfg.upsample)?;
+        if let Some(w) = why {
+            let _ = self.ev.send(Event::Notice(format!("Tryb exclusive niedostępny, gram w trybie współdzielonym. {w}")));
+        }
+        let old_rate = self.chain_rate();
+        if old_rate != Some(out.rate) {
+            let dsp = self.shared.dsp.lock().1.clone();
+            self.chain = Chain::new(out.rate, dsp);
+            self.chain.set_track_gain(self.gain.0, self.gain.1);
+        }
+        self.chain.restart_fade();
+        self.out = Some(out);
+        Ok(())
+    }
+
+    fn chain_rate(&self) -> Option<u32> {
+        self.out.as_ref().map(|o| o.rate)
+    }
+
+    fn publish_path(&self) {
+        let Some(o) = &self.out else { return };
+        let mut st = self.shared.status.lock();
+        let resampled = o.rate != st.source.rate;
+        let processed = !self.chain.is_neutral();
+        let out_bits = match o.sample {
+            Sample::Int { valid, .. } => valid as u32,
+            Sample::Float32 => 0,
+        };
+        st.path = Some(SignalPath {
+            device: o.device.clone(),
+            exclusive: o.exclusive,
+            rate: o.rate,
+            bits: match o.sample {
+                Sample::Int { valid, .. } => format!("{valid} bit"),
+                Sample::Float32 => "32 bit float".into(),
+            },
+            resampled,
+            processed,
+            bit_perfect: o.exclusive && !resampled && !processed && st.source.bits.is_some_and(|b| b <= out_bits),
+        });
+    }
+
+    /// Moves one decoded block through resampling and DSP into `ready`.
+    /// Returns false when nothing could be added.
+    fn pull(&mut self) -> Result<bool> {
+        let msg = match self.held.take() {
+            Some(m) => m,
+            None => match self.rx.try_recv() {
+                Ok(m) => m,
+                Err(_) => return Ok(false),
+            },
+        };
+        if msg.generation() != self.generation {
+            return Ok(true);
+        }
+        match msg {
+            Msg::End { .. } => {
+                self.flush_resampler()?;
+                self.ended = true;
+                Ok(false)
+            }
+            Msg::Audio { generation, token, start, info, gain, data } => {
+                if self.out.is_none() || self.src_rate != info.rate {
+                    let reopen = self.out.is_none() || self.needs_reopen(info.rate);
+                    if self.src_rate != 0 {
+                        self.flush_resampler()?;
+                    }
+                    if reopen && !self.ready.is_empty() {
+                        // Play out the previous rate first.
+                        self.src_rate = 0;
+                        self.src = None;
+                        self.held = Some(Msg::Audio { generation, token, start, info, gain, data });
+                        return Ok(false);
+                    }
+                    if reopen {
+                        let held = Msg::Audio { generation, token, start, info: info.clone(), gain, data };
+                        if let Err(e) = self.open_for(info.rate) {
+                            self.held = Some(held);
+                            return Err(e);
+                        }
+                        self.held = Some(held);
+                        let to = self.out.as_ref().map(|o| o.rate).unwrap_or(info.rate);
+                        self.src = if to != info.rate { Some(Src::new(info.rate, to)?) } else { None };
+                        self.src_rate = info.rate;
+                        return Ok(true);
+                    }
+                    let to = self.out.as_ref().map(|o| o.rate).unwrap_or(info.rate);
+                    self.src = if to != info.rate { Some(Src::new(info.rate, to)?) } else { None };
+                    self.src_rate = info.rate;
+                }
+                if gain != self.gain {
+                    self.gain = gain;
+                    self.chain.set_track_gain(gain.0, gain.1);
+                }
+                let mut buf = match &mut self.src {
+                    Some(s) => {
+                        let mut v = vec![];
+                        s.push(&data, &mut v)?;
+                        v
+                    }
+                    None => data,
+                };
+                self.chain.process(&mut buf);
+                self.segments.push_back(Segment { token, start, frames: buf.len() / 2, info });
+                self.ready.extend(buf);
+                Ok(true)
+            }
+        }
+    }
+
+    fn needs_reopen(&self, rate: u32) -> bool {
+        // The shared-mode mixer has one fixed rate; exclusive mode follows the track.
+        self.out.as_ref().is_some_and(|o| o.exclusive) && self.src_rate != rate
+    }
+
+    fn flush_resampler(&mut self) -> Result<()> {
+        if let Some(s) = &mut self.src {
+            let mut v = vec![];
+            s.flush(&mut v)?;
+            self.chain.process(&mut v);
+            if let Some(seg) = self.segments.back_mut() {
+                seg.frames += v.len() / 2;
+            }
+            self.ready.extend(v);
+        }
+        self.src = None;
+        self.src_rate = 0;
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<()> {
+        if self.held.is_some() {
+            // More was queued after what looked like the end.
+            self.ended = false;
+        }
+        let period = self.out.as_ref().map_or(1, |o| o.period_frames);
+        while self.ready.len() / 2 < period && !self.ended {
+            if !self.pull()? {
+                break;
+            }
+        }
+        if self.out.is_none() {
+            // Nothing decoded yet.
+            if self.ended {
+                self.finish();
+            }
+            self.shared.status.lock().buffering = !self.ended;
+            std::thread::sleep(Duration::from_millis(5));
+            return Ok(());
+        }
+        if self.ready.is_empty() && self.ended {
+            self.finish();
+            return Ok(());
+        }
+        if !self.running && self.ready.is_empty() {
+            self.shared.status.lock().buffering = true;
+            std::thread::sleep(Duration::from_millis(5));
+            return Ok(());
+        }
+        let Some(out) = &self.out else { return Ok(()) };
+        if self.running && !out.wait() {
+            anyhow::bail!("urządzenie przestało odpowiadać");
+        }
+        // Exclusive event mode always takes exactly one full buffer.
+        let want = if out.exclusive { out.period_frames } else { out.writable()? };
+        if want == 0 {
+            return Ok(());
+        }
+        let have = (self.ready.len() / 2).min(want);
+        let mut frame: Vec<f64> = self.ready.drain(..have * 2).collect();
+        frame.resize(want * 2, 0.0);
+
+        let source_bits = self.segments.front().and_then(|s| s.info.bits);
+        let dither = match out.sample {
+            Sample::Float32 => false,
+            Sample::Int { valid, .. } => {
+                let exact = self.src.is_none()
+                    && self.chain.is_neutral()
+                    && source_bits.is_some_and(|b| b <= valid as u32);
+                // Below 24 bits the rounding error of a 32-bit container is far under any DAC's noise.
+                !exact && valid < 32
+            }
+        };
+        let mut bytes = Vec::with_capacity(want * 8);
+        self.quant.write(&frame, out.sample, out.channels, dither, &mut bytes);
+        out.write(&bytes)?;
+        if !self.running {
+            out.start()?;
+            self.running = true;
+        }
+        self.advance(have);
+        {
+            let mut sc = self.shared.scope.lock();
+            sc.extend(frame.chunks_exact(2).map(|f| ((f[0] + f[1]) * 0.5) as f32));
+            let extra = sc.len().saturating_sub(SCOPE);
+            sc.drain(..extra);
+        }
+        self.shared.status.lock().buffering = have == 0;
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        // The last buffer is still in the hardware.
+        if self.running {
+            if let Some(o) = &self.out {
+                o.wait();
+                o.wait();
+            }
+        }
+        self.halt();
+        self.ended = false;
+        self.shared.playing.store(false, SeqCst);
+        self.shared.status.lock().buffering = false;
+        let _ = self.ev.send(Event::Finished);
+    }
+
+    fn advance(&mut self, mut frames: usize) {
+        let Some(rate) = self.out.as_ref().map(|o| o.rate as f64) else { return };
+        while frames > 0 {
+            let Some(seg) = self.segments.front_mut() else { break };
+            if seg.token != self.announced && seg.frames > 0 {
+                self.announced = seg.token;
+                {
+                    let mut st = self.shared.status.lock();
+                    st.token = seg.token;
+                    st.source = seg.info.clone();
+                }
+                let _ = self.ev.send(Event::Started(seg.token));
+                self.publish_path();
+            }
+            let Some(seg) = self.segments.front_mut() else { break };
+            let n = seg.frames.min(frames);
+            seg.frames -= n;
+            seg.start += n as f64 / rate;
+            frames -= n;
+            self.shared.status.lock().position = seg.start;
+            if seg.frames == 0 {
+                self.segments.pop_front();
+            }
+        }
+    }
+}
+
+fn pro_audio_priority() {
+    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0;
+    // SAFETY: `task` is a valid nul-terminated wide string and `index` outlives the call.
+    unsafe {
+        windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_keeps_time_and_tone() {
+        let mut s = Src::new(44_100, 96_000).unwrap();
+        let sine = |rate: f64, n: usize| -> Vec<f64> {
+            (0..n).flat_map(|i| [(i as f64 / rate * 1000.0 * std::f64::consts::TAU).sin() * 0.5; 2]).collect()
+        };
+        let mut out = vec![];
+        for c in sine(44_100.0, 44_100).chunks(700) {
+            s.push(c, &mut out).unwrap();
+        }
+        s.flush(&mut out).unwrap();
+        // Fit the tone (the delay has a sub-sample remainder) and measure what is left over.
+        let w = std::f64::consts::TAU * 1000.0 / 96_000.0;
+        let x: Vec<f64> = (0..86_400).map(|i| out[(i + 2000) * 2]).collect();
+        let n = x.len() as f64;
+        let c = x.iter().enumerate().map(|(i, v)| v * (w * i as f64).cos()).sum::<f64>() * 2.0 / n;
+        let d = x.iter().enumerate().map(|(i, v)| v * (w * i as f64).sin()).sum::<f64>() * 2.0 / n;
+        assert!((c.hypot(d) - 0.5).abs() < 1e-5);
+        let phase = c.atan2(d) - (w * 2000.0) % std::f64::consts::TAU;
+        assert!((phase.sin() / w).abs() < 1.0, "more than one sample off");
+        let rest = x.iter().enumerate().map(|(i, v)| (v - c * (w * i as f64).cos() - d * (w * i as f64).sin()).powi(2)).sum::<f64>() / n;
+        let db = 10.0 * (rest / 0.125).log10();
+        println!("resampler error {db:.1} dB");
+        assert!(db < -100.0, "{db}");
+    }
+}

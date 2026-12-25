@@ -1,0 +1,1377 @@
+//! Application state and behaviour. Drawing lives in `views`.
+
+pub mod icons;
+mod input;
+mod views;
+mod viz;
+
+use crate::audio::decode::waveform;
+use crate::audio::output::{DeviceInfo, devices};
+use crate::audio::{Engine, Event, Status};
+use crate::downloads::Downloads;
+use crate::glass::{Glass, GlassRef, Scene};
+use crate::library::{self, Album, Lyrics};
+use crate::model::*;
+use crate::sources::{self, Origin, RemoteAlbum};
+use crate::{net, paths};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use gpui::prelude::*;
+use gpui::*;
+use input::{InputEvent, TextInput};
+use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Home,
+    Search,
+    Popular,
+    Songs,
+    Albums,
+    Liked,
+    Playlist(u64),
+    Album(String),
+    Artist(String),
+    Remote(RemoteAlbum),
+    Downloads,
+    Sound,
+    Settings,
+    NowPlaying,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Drag {
+    Seek,
+    BigSeek,
+    Volume,
+    Eq(usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Queue,
+    Lyrics,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Online,
+    Mine,
+    Concerts,
+    Server,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shelf {
+    Playlists,
+    Albums,
+    Artists,
+}
+
+#[derive(Clone)]
+struct Menu {
+    track: Track,
+    at: Point<Pixels>,
+    /// Position in the queue, when opened from there.
+    queue_ix: Option<usize>,
+}
+
+#[derive(Clone)]
+enum Dialog {
+    NewPlaylist(Vec<Track>),
+    Rename(u64),
+    Delete(u64),
+}
+
+/// Results of background work.
+enum Msg {
+    Library(Vec<Track>),
+    Scene(String, Arc<Scene>),
+    Cover(String, Option<String>),
+    Wave(String, Option<Vec<f32>>),
+    Lyrics(String, Option<Lyrics>),
+    Popular(usize, Result<Vec<Track>, String>),
+    Concerts(Result<Vec<RemoteAlbum>, String>),
+    Online(u64, Result<Vec<Track>, String>),
+    Archive(u64, Result<Vec<RemoteAlbum>, String>),
+    Server(u64, Result<(Vec<RemoteAlbum>, Vec<Track>), String>),
+    Remote(String, Result<Vec<Track>, String>),
+    Login(ServerLogin, Result<(), String>),
+    Devices(Vec<DeviceInfo>),
+}
+
+enum Fetch<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+pub struct Shell {
+    focus: FocusHandle,
+    glass: GlassRef,
+    engine: Engine,
+    downloads: Downloads,
+    state: State,
+    dirty: bool,
+    saved: Instant,
+
+    lib: Vec<Track>,
+    lib_ids: HashSet<String>,
+    albums: Vec<Album>,
+    artists: Vec<(String, usize, Option<String>)>,
+    scanning: bool,
+
+    view: View,
+    history: Vec<View>,
+    list: Rc<Vec<Track>>,
+    remote: Fetch<Vec<Track>>,
+
+    /// Queue order before shuffling.
+    unshuffled: Option<Vec<Track>>,
+    token: u64,
+    current_token: u64,
+    next: Option<(u64, usize, String)>,
+    failed: HashSet<String>,
+    current: Option<Track>,
+    restored: bool,
+    status: Status,
+
+    wave: Option<Vec<f32>>,
+    wave_for: String,
+    lyrics: Option<Lyrics>,
+    bands: Vec<f32>,
+    tint: String,
+
+    side: Option<Side>,
+    /// What the playback screen shows next to the artwork.
+    stage_lyrics: bool,
+    menu: Option<Menu>,
+    dialog: Option<Dialog>,
+    toast: Option<(String, Instant)>,
+    drag: Option<Drag>,
+    drag_value: f32,
+    tracks_bounds: Rc<RefCell<HashMap<Drag, Bounds<Pixels>>>>,
+    muted_from: Option<f64>,
+    sleep_at: Option<Instant>,
+
+    search: Entity<TextInput>,
+    name: Entity<TextInput>,
+    login: [Entity<TextInput>; 3],
+    login_state: Fetch<()>,
+    tab: Tab,
+    shelf: Shelf,
+    /// Width available to the current page.
+    page_w: f32,
+    /// Widths of the library and the queue.
+    side_w: (f32, f32),
+    genre: usize,
+    popular: Fetch<Vec<Track>>,
+    concerts: Fetch<Vec<RemoteAlbum>>,
+    online: Fetch<Vec<Track>>,
+    query_id: u64,
+    query_due: Option<Instant>,
+    archive: Fetch<Vec<RemoteAlbum>>,
+    server: Fetch<(Vec<RemoteAlbum>, Vec<Track>)>,
+    devices: Vec<DeviceInfo>,
+
+    covers: HashMap<String, Option<String>>,
+    cover_tx: Sender<(String, Option<ServerLogin>)>,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    media: Option<MediaControls>,
+    media_rx: Receiver<MediaControlEvent>,
+    ticks: u64,
+}
+
+fn rng() -> usize {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish() as usize
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut state: State = paths::load_json("state.json");
+        if let Some(s) = &mut state.server {
+            sources::load_password(s);
+        }
+        let lib: Vec<Track> = paths::load_json("library.json");
+        let (tx, rx) = unbounded();
+
+        let (cover_tx, cover_rx) = unbounded::<(String, Option<ServerLogin>)>();
+        for _ in 0..4 {
+            let (rx, tx) = (cover_rx.clone(), tx.clone());
+            std::thread::spawn(move || {
+                for (c, server) in rx {
+                    let r = sources::fetch_cover(&c, server.as_ref());
+                    let _ = tx.send(Msg::Cover(c, r));
+                }
+            });
+        }
+
+        let (media_tx, media_rx) = unbounded();
+        let media = media_controls(window, media_tx);
+
+        let search = cx.new(|cx| TextInput::new("Czego chcesz posłuchać?", false, cx));
+        let name = cx.new(|cx| TextInput::new("Nazwa playlisty", false, cx));
+        let login = [
+            cx.new(|cx| TextInput::new("https://muzyka.example.com", false, cx)),
+            cx.new(|cx| TextInput::new("Użytkownik", false, cx)),
+            cx.new(|cx| TextInput::new("Hasło", true, cx)),
+        ];
+        if let Some(s) = &state.server {
+            login[0].update(cx, |i, cx| i.set_text(&s.url, cx));
+            login[1].update(cx, |i, cx| i.set_text(&s.user, cx));
+        }
+        cx.subscribe(&search, |this: &mut Self, _, e: &InputEvent, cx| match e {
+            InputEvent::Changed => {
+                this.go(View::Search, cx);
+                this.query_due = Some(Instant::now() + Duration::from_millis(450));
+                this.refresh_list(cx);
+            }
+            InputEvent::Enter => {
+                this.go(View::Search, cx);
+                this.run_search(cx)
+            }
+            InputEvent::Escape => {}
+        })
+        .detach();
+        cx.subscribe(&name, |this: &mut Self, _, e: &InputEvent, cx| match e {
+            InputEvent::Enter => this.confirm_dialog(cx),
+            InputEvent::Escape => {
+                this.dialog = None;
+                cx.notify();
+            }
+            InputEvent::Changed => {}
+        })
+        .detach();
+        for i in &login {
+            cx.subscribe(i, |this: &mut Self, _, e: &InputEvent, cx| {
+                if let InputEvent::Enter = e {
+                    this.connect(cx);
+                }
+            })
+            .detach();
+        }
+
+        let glass: GlassRef = Rc::new(RefCell::new(Glass::new(Scene::new(None, ""))));
+
+        let current = state.queue.get(state.queue_pos).cloned();
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            glass,
+            engine: Engine::new(state.dsp.clone(), state.output.clone()),
+            downloads: Downloads::new(),
+            state,
+            dirty: false,
+            saved: Instant::now(),
+            lib: vec![],
+            lib_ids: HashSet::new(),
+            albums: vec![],
+            artists: vec![],
+            scanning: false,
+            view: View::Home,
+            history: vec![],
+            list: Default::default(),
+            remote: Fetch::Idle,
+            unshuffled: None,
+            token: 0,
+            current_token: 0,
+            next: None,
+            failed: HashSet::new(),
+            restored: current.is_some(),
+            current,
+            status: Status::default(),
+            wave: None,
+            wave_for: String::new(),
+            lyrics: None,
+            bands: vec![],
+            tint: String::new(),
+            side: Some(Side::Queue),
+            stage_lyrics: false,
+            menu: None,
+            dialog: None,
+            toast: None,
+            drag: None,
+            drag_value: 0.0,
+            tracks_bounds: Default::default(),
+            muted_from: None,
+            sleep_at: None,
+            search,
+            name,
+            login,
+            login_state: Fetch::Idle,
+            tab: Tab::Online,
+            shelf: Shelf::Playlists,
+            page_w: 600.0,
+            side_w: (270.0, 300.0),
+            genre: 0,
+            popular: Fetch::Loading,
+            concerts: Fetch::Loading,
+            online: Fetch::Idle,
+            query_id: 0,
+            query_due: None,
+            archive: Fetch::Idle,
+            server: Fetch::Idle,
+            devices: vec![],
+            covers: HashMap::new(),
+            cover_tx,
+            tx,
+            rx,
+            media,
+            media_rx,
+            ticks: 0,
+        };
+        this.set_library(lib, cx);
+        this.rescan(cx);
+        this.load_devices();
+        this.load_popular(0);
+        this.work(|| Msg::Concerts(sources::archive_search("").map_err(|e| e.to_string())));
+        this.track_visuals();
+        window.focus(&this.focus, cx);
+        cx.on_app_quit(|this: &mut Self, _| {
+            this.save();
+            async {}
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        std::thread::spawn(|| net::trim_cache(3 << 30));
+        this
+    }
+
+    fn work(&self, f: impl FnOnce() -> Msg + Send + 'static) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+    }
+
+    fn save(&mut self) {
+        self.dirty = false;
+        self.saved = Instant::now();
+        if let Err(e) = paths::save_json("state.json", &self.state) {
+            self.say(format!("Nie udało się zapisać ustawień: {e}"));
+        }
+    }
+
+    fn say(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), Instant::now()));
+    }
+
+    // ---- main loop -------------------------------------------------------
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticks += 1;
+        let mut changed = false;
+        while let Ok(e) = self.engine.events.try_recv() {
+            self.on_engine(e, cx);
+            changed = true;
+        }
+        while let Ok(e) = self.media_rx.try_recv() {
+            self.on_media(e, cx);
+            changed = true;
+        }
+        while let Ok(m) = self.rx.try_recv() {
+            self.on_msg(m, cx);
+            changed = true;
+        }
+        while let Ok(t) = self.downloads.finished.try_recv() {
+            self.lib.retain(|x| x.source != t.source);
+            self.lib.push(t);
+            let mut lib = std::mem::take(&mut self.lib);
+            library::sort(&mut lib);
+            self.set_library(lib, cx);
+            self.save_library();
+            changed = true;
+        }
+        if self.query_due.is_some_and(|t| t <= Instant::now()) {
+            self.run_search(cx);
+        }
+        if self.sleep_at.is_some_and(|t| t <= Instant::now()) {
+            self.sleep_at = None;
+            self.engine.set_playing(false);
+            self.say("Wyłącznik czasowy zatrzymał muzykę");
+            changed = true;
+        }
+        if self.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(5)) {
+            self.toast = None;
+            changed = true;
+        }
+        if self.dirty && self.saved.elapsed() > Duration::from_secs(2) {
+            self.save();
+        }
+
+        let was = (self.status.playing, self.status.buffering, self.status.path.clone());
+        self.status = self.engine.status();
+        if (self.status.playing, self.status.buffering, self.status.path.clone()) != was {
+            self.update_media();
+            changed = true;
+        }
+        if self.view == View::NowPlaying {
+            let playing = self.status.playing && !self.status.buffering;
+            let rate = self.status.path.as_ref().map_or(48_000, |p| p.rate) as f32;
+            let target = if playing { {
+                // Drawn as recorded, not as loud as it happens to be played.
+                let gain = self.state.dsp.volume_gain().max(1e-3) as f32;
+                let scope: Vec<f32> = self.engine.scope().iter().map(|x| x / gain).collect();
+                viz::spectrum(&scope, rate, 40)
+            } } else { vec![0.0; 40] };
+            self.bands.resize(40, 0.0);
+            let mut moving = false;
+            for (b, t) in self.bands.iter_mut().zip(target) {
+                let k = if t > *b { 0.45 } else { 0.12 };
+                moving |= (t - *b).abs() > 0.002;
+                *b += (t - *b) * k;
+            }
+            changed |= moving;
+        }
+        let progress = self.status.playing && self.ticks.is_multiple_of(6);
+        let downloading = self.ticks.is_multiple_of(8) && self.downloads.active() > 0;
+        if changed || progress || downloading {
+            cx.notify();
+        }
+    }
+
+    fn on_engine(&mut self, e: Event, cx: &mut Context<Self>) {
+        match e {
+            Event::Started(tok) => {
+                if let Some((t, ix, id)) = self.next.clone()
+                    && t == tok
+                {
+                    self.next = None;
+                    self.current_token = tok;
+                    // The queue may have been reordered since; find the song again.
+                    let q = &self.state.queue;
+                    let ix = if q.get(ix).is_some_and(|t| t.id == id) { Some(ix) } else { q.iter().position(|t| t.id == id) };
+                    if let Some(ix) = ix {
+                        self.state.queue_pos = ix;
+                        self.set_current(ix);
+                    }
+                } else if tok != self.current_token {
+                    // Decoded ahead before the queue changed. Play what is really next.
+                    self.advance(cx);
+                    return;
+                }
+                if let Some(t) = self.current.clone() {
+                    self.failed.remove(&t.id);
+                    *self.state.plays.entry(t.id.clone()).or_default() += 1;
+                    self.state.recent.retain(|r| r.id != t.id);
+                    self.state.recent.insert(0, t);
+                    self.state.recent.truncate(60);
+                    self.dirty = true;
+                }
+                self.queue_next();
+                self.track_visuals();
+                self.update_media();
+            }
+            Event::Finished => {
+                if self.next_index().is_some() {
+                    self.advance(cx);
+                }
+                self.update_media();
+            }
+            Event::Failed(tok, why) => {
+                let bad = match &self.next {
+                    Some((t, ix, _)) if *t == tok => self.state.queue.get(*ix).cloned(),
+                    _ if tok == self.current_token => self.current.clone(),
+                    _ => return,
+                };
+                let Some(bad) = bad else { return };
+                self.say(format!("„{}” – {why}", bad.title));
+                self.failed.insert(bad.id);
+                if tok == self.current_token {
+                    if self.next_index().is_some() {
+                        self.advance(cx);
+                    } else {
+                        self.engine.stop();
+                    }
+                } else {
+                    self.next = None;
+                    self.queue_next();
+                }
+            }
+            Event::Notice(s) => self.say(s),
+        }
+    }
+
+    fn on_media(&mut self, e: MediaControlEvent, cx: &mut Context<Self>) {
+        match e {
+            MediaControlEvent::Play if !self.status.playing => self.toggle(cx),
+            MediaControlEvent::Pause | MediaControlEvent::Stop if self.status.playing => self.toggle(cx),
+            MediaControlEvent::Toggle => self.toggle(cx),
+            MediaControlEvent::Next => self.skip(cx),
+            MediaControlEvent::Previous => self.previous(cx),
+            MediaControlEvent::SetPosition(p) => self.seek(p.0.as_secs_f64()),
+            _ => {}
+        }
+    }
+
+    fn update_media(&mut self) {
+        let cover = self
+            .current
+            .as_ref()
+            .and_then(|t| self.local_cover(t.cover.as_deref()))
+            .map(|c| format!("file://{c}"));
+        let (Some(m), Some(t)) = (&mut self.media, &self.current) else { return };
+        let _ = m.set_metadata(MediaMetadata {
+            title: Some(&t.title),
+            artist: Some(&t.artist),
+            album: Some(&t.album),
+            cover_url: cover.as_deref(),
+            duration: (t.secs > 0.0).then(|| Duration::from_secs_f64(t.secs)),
+        });
+        let progress = Some(MediaPosition(Duration::from_secs_f64(self.status.position.max(0.0))));
+        let _ = m.set_playback(if self.status.playing {
+            MediaPlayback::Playing { progress }
+        } else {
+            MediaPlayback::Paused { progress }
+        });
+    }
+
+    fn on_msg(&mut self, m: Msg, cx: &mut Context<Self>) {
+        match m {
+            Msg::Library(l) => {
+                self.scanning = false;
+                self.set_library(l, cx);
+                self.save_library();
+            }
+            Msg::Scene(key, b) => {
+                if key == self.tint {
+                    self.glass.borrow_mut().set_scene(b);
+                }
+            }
+            Msg::Cover(key, path) => {
+                let mine = self.current.as_ref().is_some_and(|t| t.cover.as_deref() == Some(&key));
+                self.covers.insert(key, path);
+                if mine {
+                    self.track_visuals();
+                    self.update_media();
+                }
+            }
+            Msg::Wave(id, w) => {
+                if id == self.wave_for {
+                    self.wave = w;
+                }
+            }
+            Msg::Lyrics(id, l) => {
+                if self.current.as_ref().is_some_and(|t| t.id == id) {
+                    self.lyrics = l;
+                }
+            }
+            Msg::Popular(g, r) if g == self.genre => {
+                self.popular = r.map_or_else(Fetch::Failed, Fetch::Ready);
+                self.refresh_list(cx);
+            }
+            Msg::Popular(..) => {}
+            Msg::Concerts(r) => self.concerts = r.map_or_else(Fetch::Failed, Fetch::Ready),
+            Msg::Online(q, r) if q == self.query_id => {
+                self.online = r.map_or_else(Fetch::Failed, Fetch::Ready);
+                self.refresh_list(cx);
+            }
+            Msg::Online(..) => {}
+            Msg::Archive(q, r) if q == self.query_id => self.archive = r.map_or_else(Fetch::Failed, Fetch::Ready),
+            Msg::Server(q, r) if q == self.query_id => self.server = r.map_or_else(Fetch::Failed, Fetch::Ready),
+            Msg::Archive(..) | Msg::Server(..) => {}
+            Msg::Remote(id, r) => {
+                if matches!(&self.view, View::Remote(a) if a.id == id) {
+                    match r {
+                        Ok(t) => {
+                            self.list = Rc::new(t.clone());
+                            self.remote = Fetch::Ready(t);
+                        }
+                        Err(e) => self.remote = Fetch::Failed(e),
+                    }
+                }
+            }
+            Msg::Login(l, r) => match r {
+                Ok(()) => {
+                    if let Err(e) = sources::save_password(&l) {
+                        self.say(format!("Nie udało się zapisać hasła w systemie: {e}"));
+                    }
+                    self.state.server = Some(l);
+                    self.login_state = Fetch::Ready(());
+                    self.dirty = true;
+                }
+                Err(e) => self.login_state = Fetch::Failed(e),
+            },
+            Msg::Devices(d) => self.devices = d,
+        }
+        cx.notify();
+    }
+
+    // ---- library ---------------------------------------------------------
+
+    fn set_library(&mut self, lib: Vec<Track>, cx: &mut Context<Self>) {
+        self.lib_ids = lib.iter().map(|t| t.id.clone()).collect();
+        self.albums = library::albums(&lib);
+        let mut artists: HashMap<String, (usize, Option<String>)> = HashMap::new();
+        for t in &lib {
+            let a = artists.entry(t.album_artist.clone()).or_default();
+            a.0 += 1;
+            a.1 = a.1.take().or_else(|| t.cover.clone());
+        }
+        self.artists = artists.into_iter().map(|(n, (c, i))| (n, c, i)).collect();
+        self.artists.sort_by_cached_key(|a| fold(&a.0));
+        self.lib = lib;
+        self.refresh_list(cx);
+    }
+
+    fn save_library(&self) {
+        paths::save_json("library.json", &self.lib).ok();
+    }
+
+    fn download_dir(&self) -> PathBuf {
+        self.state.download_dir.clone().unwrap_or_else(paths::default_downloads)
+    }
+
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        let mut roots = self.state.folders.clone();
+        roots.push(self.download_dir());
+        let known = self.lib.clone();
+        self.scanning = true;
+        self.work(move || Msg::Library(library::scan(&roots, &known)));
+        cx.notify();
+    }
+
+    fn add_paths(&mut self, dropped: &[PathBuf], cx: &mut Context<Self>) {
+        let mut files = vec![];
+        for p in dropped {
+            if p.is_dir() {
+                if !self.state.folders.contains(p) {
+                    self.state.folders.push(p.clone());
+                }
+            } else if library::is_audio(p) {
+                files.push(library::read_track(p));
+            }
+        }
+        self.dirty = true;
+        if dropped.iter().any(|p| p.is_dir()) {
+            self.rescan(cx);
+        }
+        if !files.is_empty() {
+            // Loose files are played right away, without entering the library.
+            self.play_list(files, 0, cx);
+        }
+    }
+
+    fn pick_folder(&mut self, for_downloads: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: !for_downloads, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(p))) = rx.await {
+                this.update(cx, |this, cx| {
+                    if for_downloads {
+                        this.state.download_dir = p.first().cloned();
+                        this.dirty = true;
+                        this.rescan(cx);
+                    } else {
+                        this.add_paths(&p, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn go(&mut self, v: View, cx: &mut Context<Self>) {
+        if v == self.view {
+            return;
+        }
+        let old = std::mem::replace(&mut self.view, v);
+        self.history.push(old);
+        if self.history.len() > 50 {
+            self.history.remove(0);
+        }
+        self.entered(cx);
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = self.history.pop() {
+            self.view = v;
+            self.entered(cx);
+        }
+    }
+
+    fn entered(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        match self.view.clone() {
+            View::Remote(a) => self.open_remote(a),
+            View::Sound => self.load_devices(),
+            View::Search if matches!(self.archive, Fetch::Idle) => self.run_search(cx),
+            _ => {}
+        }
+        self.refresh_list(cx);
+    }
+
+    fn load_popular(&mut self, genre: usize) {
+        self.genre = genre;
+        self.popular = Fetch::Loading;
+        self.work(move || Msg::Popular(genre, sources::audius_popular(sources::GENRES[genre].1).map_err(|e| e.to_string())));
+    }
+
+    fn open_remote(&mut self, a: RemoteAlbum) {
+        self.remote = Fetch::Loading;
+        self.list = Default::default();
+        let server = self.state.server.clone();
+        self.work(move || {
+            let r = match a.from {
+                Origin::Archive => sources::archive_album(&a),
+                Origin::Server => server.ok_or_else(|| anyhow::anyhow!("Brak połączenia z serwerem")).and_then(|s| s.album(&a.id)),
+            };
+            Msg::Remote(a.id, r.map_err(|e| e.to_string()))
+        });
+    }
+
+    /// Rebuilds the track list shown by the current view.
+    fn refresh_list(&mut self, cx: &mut Context<Self>) {
+        let pick = |f: &dyn Fn(&Track) -> bool| self.lib.iter().filter(|t| f(t)).cloned().collect::<Vec<_>>();
+        let ready = |f: &Fetch<Vec<Track>>| if let Fetch::Ready(t) = f { t.clone() } else { vec![] };
+        let list = match &self.view {
+            View::Popular => ready(&self.popular),
+            View::Search if self.tab == Tab::Online => ready(&self.online),
+            View::Songs => self.lib.clone(),
+            View::Liked => self.state.liked.clone(),
+            View::Playlist(id) => self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.tracks.clone()).unwrap_or_default(),
+            View::Album(k) => pick(&|t| t.album_key() == *k),
+            View::Artist(a) => pick(&|t| t.album_artist == *a || t.artist == *a),
+            View::Search => {
+                let words: Vec<String> = fold(self.search.read(cx).text()).split_whitespace().map(String::from).collect();
+                if words.is_empty() { vec![] } else { pick(&|t| library::matches(t, &words)) }
+            }
+            View::Remote(_) => return,
+            _ => vec![],
+        };
+        self.list = Rc::new(list);
+        cx.notify();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.query_due = None;
+        self.query_id += 1;
+        let (id, q) = (self.query_id, self.search.read(cx).text().trim().to_string());
+        self.archive = Fetch::Loading;
+        self.online = Fetch::Loading;
+        let query = q.clone();
+        self.work(move || {
+            let r = if query.is_empty() { sources::audius_popular("") } else { sources::audius_search(&query) };
+            Msg::Online(id, r.map_err(|e| e.to_string()))
+        });
+        let query = q.clone();
+        self.work(move || Msg::Archive(id, sources::archive_search(&query).map_err(|e| e.to_string())));
+        match self.state.server.clone() {
+            Some(s) => {
+                self.server = Fetch::Loading;
+                self.work(move || {
+                    let r = if q.is_empty() { s.newest().map(|a| (a, vec![])) } else { s.search(&q) };
+                    Msg::Server(id, r.map_err(|e| e.to_string()))
+                });
+            }
+            None => self.server = Fetch::Idle,
+        }
+        cx.notify();
+    }
+
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        let [url, user, password] = self.login.each_ref().map(|i| i.read(cx).text().trim().to_string());
+        let password = match (&self.state.server, password.is_empty()) {
+            (Some(s), true) if s.user == user => s.password.clone(),
+            _ => password,
+        };
+        if url.is_empty() || user.is_empty() || password.is_empty() {
+            self.login_state = Fetch::Failed("Uzupełnij adres, użytkownika i hasło".into());
+            cx.notify();
+            return;
+        }
+        let url = if url.contains("://") { url } else { format!("https://{url}") };
+        let l = ServerLogin { url, user, password };
+        self.login_state = Fetch::Loading;
+        self.work(move || {
+            let r = l.ping().map_err(|e| e.to_string());
+            Msg::Login(l, r)
+        });
+        cx.notify();
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.state.server.take() {
+            sources::forget_password(&s);
+        }
+        self.login[2].update(cx, |i, cx| i.set_text("", cx));
+        self.login_state = Fetch::Idle;
+        self.server = Fetch::Idle;
+        self.dirty = true;
+        cx.notify();
+    }
+
+    // ---- playback --------------------------------------------------------
+
+    fn play_list(&mut self, tracks: Vec<Track>, ix: usize, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.failed.clear();
+        self.state.queue = tracks;
+        self.unshuffled = None;
+        let mut ix = ix.min(self.state.queue.len() - 1);
+        if self.state.shuffle {
+            self.unshuffled = Some(self.state.queue.clone());
+            self.state.queue.swap(0, ix);
+            ix = 0;
+            shuffle(&mut self.state.queue[1..]);
+        }
+        self.play_at(ix, cx);
+    }
+
+    fn play_shuffled(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        self.state.shuffle = true;
+        let ix = rng() % tracks.len().max(1);
+        self.play_list(tracks, ix, cx);
+    }
+
+    fn play_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.play_from(ix, 0.0, cx);
+    }
+
+    fn play_from(&mut self, ix: usize, start: f64, cx: &mut Context<Self>) {
+        let Some(t) = self.state.queue.get(ix).cloned() else { return };
+        self.restored = false;
+        self.token += 1;
+        self.current_token = self.token;
+        self.next = None;
+        self.state.queue_pos = ix;
+        self.dirty = true;
+        self.set_current(ix);
+        match self.playable(&t).request(self.token, start, self.state.server.as_ref()) {
+            Ok(r) => self.engine.play(r),
+            Err(e) => {
+                self.engine.stop();
+                self.say(e.to_string());
+            }
+        }
+        self.track_visuals();
+        cx.notify();
+    }
+
+    fn set_current(&mut self, ix: usize) {
+        self.current = self.state.queue.get(ix).cloned();
+        self.lyrics = None;
+    }
+
+    /// Prefers the downloaded copy of a remote track.
+    fn playable(&self, t: &Track) -> Track {
+        self.downloaded(t).cloned().unwrap_or_else(|| t.clone())
+    }
+
+    fn downloaded(&self, t: &Track) -> Option<&Track> {
+        if t.is_local() {
+            return None;
+        }
+        if let Some(crate::downloads::JobState::Done(p)) = self.downloads.state(&t.id) {
+            return self.lib.iter().find(|l| l.source == Source::Local(p.clone()));
+        }
+        self.lib.iter().find(|l| {
+            l.no == t.no && l.title == t.title && l.album == t.album && matches!(&l.source, Source::Local(p) if p.starts_with(self.download_dir()))
+        })
+    }
+
+    fn next_index(&self) -> Option<usize> {
+        let (pos, len) = (self.state.queue_pos, self.state.queue.len());
+        let ok = |i: &usize| self.state.queue.get(*i).is_some_and(|t| !self.failed.contains(&t.id));
+        if self.state.repeat == Repeat::One && ok(&pos) {
+            return Some(pos);
+        }
+        (pos + 1..len).find(ok).or_else(|| {
+            if self.state.repeat == Repeat::Off { None } else { (0..len.min(pos + 1)).find(ok) }
+        })
+    }
+
+    fn queue_next(&mut self) {
+        let want = self.next_index().map(|i| (i, self.state.queue[i].id.clone()));
+        if self.next.as_ref().map(|n| (n.1, n.2.clone())) == want {
+            return;
+        }
+        match want {
+            Some((ix, id)) => {
+                self.token += 1;
+                let t = self.playable(&self.state.queue[ix]);
+                match t.request(self.token, 0.0, self.state.server.as_ref()) {
+                    Ok(r) => {
+                        self.next = Some((self.token, ix, id));
+                        self.engine.set_next(Some(r));
+                    }
+                    Err(_) => {
+                        self.next = None;
+                        self.engine.set_next(None);
+                    }
+                }
+            }
+            None => {
+                self.next = None;
+                self.engine.set_next(None);
+            }
+        }
+    }
+
+    /// After any edit of the queue.
+    fn queue_changed(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.queue_next();
+        cx.notify();
+    }
+
+    fn advance(&mut self, cx: &mut Context<Self>) {
+        match self.next_index() {
+            Some(i) => self.play_at(i, cx),
+            None => self.engine.stop(),
+        }
+    }
+
+    fn skip(&mut self, cx: &mut Context<Self>) {
+        let (pos, len) = (self.state.queue_pos, self.state.queue.len());
+        if pos + 1 < len {
+            self.play_at(pos + 1, cx);
+        } else if self.state.repeat != Repeat::Off && len > 0 {
+            self.play_at(0, cx);
+        }
+    }
+
+    fn previous(&mut self, cx: &mut Context<Self>) {
+        if self.status.position > 3.0 || self.state.queue_pos == 0 {
+            if self.restored { self.play_at(self.state.queue_pos, cx) } else { self.seek(0.0) }
+        } else {
+            self.play_at(self.state.queue_pos - 1, cx);
+        }
+    }
+
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.current.is_none() {
+            if !self.lib.is_empty() {
+                self.play_shuffled(self.lib.clone(), cx);
+            }
+        } else if self.restored || (!self.status.playing && self.at_end()) {
+            self.play_at(self.state.queue_pos, cx);
+        } else {
+            self.engine.set_playing(!self.status.playing);
+        }
+        cx.notify();
+    }
+
+    fn duration(&self) -> f64 {
+        self.status.source.duration.filter(|d| *d > 0.0 && !self.restored).or(self.current.as_ref().map(|t| t.secs)).unwrap_or(0.0)
+    }
+
+    fn at_end(&self) -> bool {
+        self.duration() > 0.0 && self.status.position >= self.duration() - 0.3
+    }
+
+    fn seek(&mut self, secs: f64) {
+        if self.restored || self.current.is_none() {
+            return;
+        }
+        let end = self.duration();
+        self.engine.seek(if end > 0.0 { secs.clamp(0.0, (end - 0.5).max(0.0)) } else { secs.max(0.0) });
+        self.status.position = secs;
+    }
+
+    fn set_volume(&mut self, v: f64) {
+        // The end of the slider means full scale, otherwise bit-perfect would be a matter of aim.
+        let v = if v > 0.97 { 1.0 } else { v };
+        self.state.dsp.volume = v.clamp(0.0, 1.0);
+        self.push_dsp();
+    }
+
+    fn mute(&mut self) {
+        match self.muted_from.take() {
+            Some(v) if self.state.dsp.volume == 0.0 => self.set_volume(v),
+            _ => {
+                self.muted_from = Some(self.state.dsp.volume.max(0.05));
+                self.set_volume(0.0);
+            }
+        }
+    }
+
+    fn push_dsp(&mut self) {
+        self.engine.set_dsp(self.state.dsp.clone());
+        self.dirty = true;
+    }
+
+    fn push_output(&mut self) {
+        self.engine.set_output(self.state.output.clone());
+        self.dirty = true;
+    }
+
+    fn load_devices(&self) {
+        self.work(|| Msg::Devices(devices().unwrap_or_default()));
+    }
+
+    fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        self.state.shuffle = !self.state.shuffle;
+        let pos = self.state.queue_pos;
+        if self.state.shuffle {
+            self.unshuffled = Some(self.state.queue.clone());
+            if pos + 1 < self.state.queue.len() {
+                shuffle(&mut self.state.queue[pos + 1..]);
+            }
+        } else if let Some(mut q) = self.unshuffled.take() {
+            // Keep songs that were queued or removed in the meantime.
+            let have: HashSet<&String> = self.state.queue.iter().map(|t| &t.id).collect();
+            q.retain(|t| have.contains(&t.id));
+            let had: HashSet<String> = q.iter().map(|t| t.id.clone()).collect();
+            q.extend(self.state.queue.iter().filter(|t| !had.contains(&t.id)).cloned());
+            let id = self.current.as_ref().map(|t| t.id.clone());
+            self.state.queue_pos = q.iter().position(|t| Some(&t.id) == id.as_ref()).unwrap_or(0);
+            self.state.queue = q;
+        }
+        self.queue_changed(cx);
+    }
+
+    fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.state.repeat = match self.state.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
+        self.queue_changed(cx);
+    }
+
+    fn enqueue(&mut self, tracks: Vec<Track>, next: bool, cx: &mut Context<Self>) {
+        if self.current.is_none() {
+            return self.play_list(tracks, 0, cx);
+        }
+        let n = tracks.len();
+        let at = if next { self.state.queue_pos + 1 } else { self.state.queue.len() };
+        self.state.queue.splice(at..at, tracks);
+        self.say(if n == 1 { "Dodano do kolejki".into() } else { format!("Dodano do kolejki: {n}") });
+        self.queue_changed(cx);
+    }
+
+    fn unqueue(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.state.queue.len() || ix == self.state.queue_pos {
+            return;
+        }
+        self.state.queue.remove(ix);
+        if ix < self.state.queue_pos {
+            self.state.queue_pos -= 1;
+        }
+        self.queue_changed(cx);
+    }
+
+    fn clear_upcoming(&mut self, cx: &mut Context<Self>) {
+        self.state.queue.truncate(self.state.queue_pos + 1);
+        self.queue_changed(cx);
+    }
+
+    // ---- collections -----------------------------------------------------
+
+    fn is_liked(&self, id: &str) -> bool {
+        self.state.liked.iter().any(|t| t.id == id)
+    }
+
+    fn like(&mut self, t: &Track, cx: &mut Context<Self>) {
+        if self.is_liked(&t.id) {
+            self.state.liked.retain(|x| x.id != t.id);
+        } else {
+            self.state.liked.insert(0, t.clone());
+        }
+        self.dirty = true;
+        self.refresh_list(cx);
+    }
+
+    fn download(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        let dir = self.download_dir();
+        let todo: Vec<Track> = tracks.into_iter().filter(|t| t.can_download() && self.downloaded(t).is_none()).collect();
+        self.say(match todo.len() {
+            0 => "Nie ma tu nic nowego do pobrania".into(),
+            1 => format!("Pobieram „{}”", todo[0].title),
+            n => format!("Pobieram {}", songs(n)),
+        });
+        for t in todo {
+            self.downloads.add(t, self.state.server.clone(), dir.clone());
+        }
+        cx.notify();
+    }
+
+    fn add_to_playlist(&mut self, id: u64, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if let Some(p) = self.state.playlists.iter_mut().find(|p| p.id == id) {
+            p.tracks.extend(tracks);
+            let name = p.name.clone();
+            self.say(format!("Dodano do „{name}”"));
+            self.dirty = true;
+            self.refresh_list(cx);
+        }
+    }
+
+    fn remove_from_playlist(&mut self, id: u64, track: &str, cx: &mut Context<Self>) {
+        if let Some(p) = self.state.playlists.iter_mut().find(|p| p.id == id)
+            && let Some(i) = p.tracks.iter().position(|t| t.id == track)
+        {
+            p.tracks.remove(i);
+            self.dirty = true;
+            self.refresh_list(cx);
+        }
+    }
+
+    fn open_dialog(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match &d {
+            Dialog::Rename(id) => self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.menu = None;
+        self.name.update(cx, |i, cx| i.set_text(&text, cx));
+        let focus = self.name.read(cx).focus.clone();
+        window.focus(&focus, cx);
+        self.dialog = Some(d);
+        cx.notify();
+    }
+
+    fn confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).text().trim().to_string();
+        match self.dialog.take() {
+            Some(Dialog::NewPlaylist(tracks)) => {
+                let name = if name.is_empty() { format!("Playlista {}", self.state.playlists.len() + 1) } else { name };
+                let id = self.state.playlists.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                let stay = !tracks.is_empty();
+                self.state.playlists.push(Playlist { id, name, tracks });
+                if !stay {
+                    self.go(View::Playlist(id), cx);
+                }
+            }
+            Some(Dialog::Rename(id)) if !name.is_empty() => {
+                if let Some(p) = self.state.playlists.iter_mut().find(|p| p.id == id) {
+                    p.name = name;
+                }
+            }
+            Some(Dialog::Delete(id)) => {
+                self.state.playlists.retain(|p| p.id != id);
+                self.history.retain(|v| *v != View::Playlist(id));
+                if self.view == View::Playlist(id) {
+                    self.view = View::Home;
+                    self.entered(cx);
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    // ---- visuals ---------------------------------------------------------
+
+    fn local_cover(&self, cover: Option<&str>) -> Option<String> {
+        let c = cover?;
+        if c.starts_with("https://") || c.starts_with("server-cover:") {
+            self.covers.get(c).cloned().flatten()
+        } else {
+            Some(c.into())
+        }
+    }
+
+    /// Path to show now; starts fetching remote art the first time it is needed.
+    fn cover(&mut self, cover: Option<&str>) -> Option<String> {
+        let c = cover?;
+        if !(c.starts_with("https://") || c.starts_with("server-cover:")) {
+            return Some(c.into());
+        }
+        if let Some(p) = self.covers.get(c) {
+            return p.clone();
+        }
+        self.covers.insert(c.into(), None);
+        let _ = self.cover_tx.send((c.into(), self.state.server.clone()));
+        None
+    }
+
+    /// Recolours the room and loads the waveform and lyrics of the current track.
+    fn track_visuals(&mut self) {
+        let Some(t) = self.current.clone() else { return };
+        let cover = self.cover(t.cover.as_deref());
+        let key = cover.clone().unwrap_or_else(|| t.album_key());
+        if key != self.tint {
+            self.tint = key.clone();
+            self.work(move || {
+                let scene = Scene::new(cover.as_deref(), &key);
+                Msg::Scene(key, Arc::new(scene))
+            });
+        }
+        let t = self.playable(&t);
+        let file = match &t.source {
+            Source::Local(p) => Some(p.clone()),
+            _ => t.url(self.state.server.as_ref()).ok().map(|u| net::cached_path(&u, &t.ext)),
+        };
+        if self.wave_for != t.id {
+            self.wave_for = t.id.clone();
+            self.wave = None;
+            if let Some(f) = file.clone() {
+                let id = t.id.clone();
+                self.work(move || {
+                    // A stream is complete once it has moved into the cache.
+                    for _ in 0..600 {
+                        if f.is_file() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Msg::Wave(id, waveform(&f, 600).ok())
+                });
+            }
+        }
+        if let (Source::Local(p), Some(cur)) = (t.source, &self.current) {
+            let id = cur.id.clone();
+            self.work(move || Msg::Lyrics(id, library::lyrics(&p)));
+        }
+    }
+
+    fn accent(&self) -> Hsla {
+        self.glass.borrow().accent()
+    }
+
+    // ---- pointer and keyboard --------------------------------------------
+
+    fn drag_to(&mut self, d: Drag, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(b) = self.tracks_bounds.borrow().get(&d).copied() else { return };
+        let x = ((at.x - b.left()) / b.size.width).clamp(0.0, 1.0);
+        let y = ((at.y - b.top()) / b.size.height).clamp(0.0, 1.0);
+        match d {
+            Drag::Seek | Drag::BigSeek => self.drag_value = x,
+            Drag::Volume => self.set_volume(x as f64),
+            Drag::Eq(i) => {
+                let db = ((0.5 - y as f64) * 24.0 * 2.0).round() / 2.0;
+                self.state.dsp.eq[i] = db.clamp(-12.0, 12.0);
+                self.state.dsp.eq_on = true;
+                self.push_dsp();
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_drag(&mut self, d: Drag, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if matches!(d, Drag::Seek | Drag::BigSeek) && (self.restored || self.current.is_none()) {
+            return;
+        }
+        self.drag = Some(d);
+        self.drag_to(d, at, cx);
+    }
+
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(Drag::Seek | Drag::BigSeek) = self.drag.take() {
+            self.seek(self.drag_value as f64 * self.duration());
+            cx.notify();
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        if let Some(Drag::Seek | Drag::BigSeek) = self.drag {
+            return self.drag_value;
+        }
+        let d = self.duration();
+        if d > 0.0 && !self.restored { (self.status.position / d) as f32 } else { 0.0 }
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (key, m) = (e.keystroke.key.as_str(), e.keystroke.modifiers);
+        if key == "escape" {
+            if self.dialog.take().is_some() || self.menu.take().is_some() {
+            } else if self.view == View::NowPlaying {
+                self.back(cx);
+            }
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        let ctrl = m.control && !m.alt;
+        match key {
+            "f" | "k" if ctrl => {
+                self.go(View::Search, cx);
+                let f = self.search.read(cx).focus.clone();
+                window.focus(&f, cx);
+                return;
+            }
+            "right" if ctrl => return self.skip(cx),
+            "left" if ctrl => return self.previous(cx),
+            _ => {}
+        }
+        let typing = std::iter::once(&self.search)
+            .chain([&self.name])
+            .chain(&self.login)
+            .any(|i| i.read(cx).focus.is_focused(window));
+        if typing {
+            return;
+        }
+        match key {
+            "space" => self.toggle(cx),
+            "right" => self.seek(self.status.position + 5.0),
+            "left" => self.seek(self.status.position - 5.0),
+            "up" => self.set_volume(self.state.dsp.volume + 0.05),
+            "down" => self.set_volume(self.state.dsp.volume - 0.05),
+            "m" => self.mute(),
+            "s" => self.toggle_shuffle(cx),
+            "r" => self.cycle_repeat(cx),
+            "l" => {
+                if let Some(t) = self.current.clone() {
+                    self.like(&t, cx);
+                }
+            }
+            "backspace" => self.back(cx),
+            _ => return,
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+}
+
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        v.swap(i, rng() % (i + 1));
+    }
+}
+
+/// Polish plural of "utwór".
+pub fn songs(n: usize) -> String {
+    let w = match (n, n % 10, n % 100) {
+        (1, _, _) => "utwór",
+        (_, 2..=4, r) if !(12..=14).contains(&r) => "utwory",
+        _ => "utworów",
+    };
+    format!("{n} {w}")
+}
+
+fn media_controls(window: &Window, tx: Sender<MediaControlEvent>) -> Option<MediaControls> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let hwnd = match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    };
+    let mut m = MediaControls::new(PlatformConfig { display_name: "Slipcurrent", dbus_name: "slipcurrent", hwnd }).ok()?;
+    m.attach(move |e| {
+        let _ = tx.send(e);
+    })
+    .ok()?;
+    Some(m)
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn polish_plurals() {
+        let got = [1, 2, 5, 12, 22, 112, 104].map(super::songs);
+        assert_eq!(got, ["1 utwór", "2 utwory", "5 utworów", "12 utworów", "22 utwory", "112 utworów", "104 utwory"]);
+    }
+}

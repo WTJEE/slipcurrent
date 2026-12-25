@@ -1,0 +1,3 @@
+# sccache cannot spawn rustc for gpui on Windows: the command line exceeds 32k characters.
+[build]
+rustc-wrapper = ""
