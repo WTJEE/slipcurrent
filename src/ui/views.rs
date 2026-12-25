@@ -6,7 +6,8 @@ pub(super) use spotify::Sp;
 
 use super::icons::icon;
 use super::*;
-use crate::audio::dsp::EQ_FREQS;
+use crate::audio::dsp::{EQ_FREQS, EQ_PRESETS};
+use crate::audio::space::Space;
 use crate::downloads::JobState;
 use crate::glass::{MENU, Pane, pane, slab};
 
@@ -22,6 +23,7 @@ const SEAM: f32 = 12.0;
 /// From the edge of the middle panel to what is in it.
 const PAD: f32 = 28.0;
 const ROW: f32 = 58.0;
+const SPACES: [(&str, Space); 4] = [("Off", Space::Off), ("Studio", Space::Studio), ("Room", Space::Room), ("Hall", Space::Hall)];
 const FADES: [(&str, f64); 4] = [("Off", 0.0), ("3 s", 3.0), ("6 s", 6.0), ("12 s", 12.0)];
 
 fn ink(a: f32) -> Hsla {
@@ -57,6 +59,27 @@ fn bars(_id: impl Into<ElementId>, color: Hsla, on: bool) -> AnyElement {
 thread_local! {
     /// Where the interface wants moving bars, renewed whenever it is drawn.
     static BARS: RefCell<Vec<(Bounds<Pixels>, ContentMask<Pixels>, Hsla)>> = const { RefCell::new(vec![]) };
+}
+
+thread_local! {
+    /// Where the equalizer is, and what of it can be seen.
+    pub(super) static FIELD: RefCell<Option<(Bounds<Pixels>, ContentMask<Pixels>)>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// Tiles with a symbol, around which the frame lets dust fly.
+    pub(super) static TILES: RefCell<Vec<(Bounds<Pixels>, ContentMask<Pixels>)>> = const { RefCell::new(vec![]) };
+}
+
+thread_local! {
+    /// Where the window can be grabbed and which buttons it has, renewed whenever it is drawn.
+    static GRIPS: RefCell<Vec<(WindowControlArea, Bounds<Pixels>)>> = const { RefCell::new(vec![]) };
+}
+
+/// Makes its parent a part of the window's frame. GPUI forgets such places in every picture
+/// that reuses the interface as it was, so the frame around the interface registers them.
+fn grip(area: WindowControlArea) -> impl IntoElement {
+    canvas(move |b, _, _| GRIPS.with_borrow_mut(|v| v.push((area, b))), |_, _, _, _| ()).absolute().inset_0().size_full()
 }
 
 /// Four small bars, dancing by the clock or lying low.
@@ -176,23 +199,30 @@ pub(super) fn sheet() -> Div {
     div().relative().rounded(px(14.)).bg(ink(0.055))
 }
 
-/// Stands in for a cover where there is a list but no artwork, in the colour of the song.
+/// Stands in for a cover where there is a list but no artwork: a symbol in the dark, with a
+/// ring of light around it.
 pub(super) fn mark(name: &str, size_px: f32, radius: f32, accent: Hsla) -> Div {
     div()
+        .relative()
         .size(px(size_px))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
+        .overflow_hidden()
         .rounded(px(radius))
-        .bg(linear_gradient(160., linear_color_stop(accent.opacity(0.30), 0.), linear_color_stop(accent.opacity(0.08), 1.)))
-        .child(icon(name, size_px * 0.42, accent))
+        .bg(linear_gradient(155., linear_color_stop(rgb(0x111a28), 0.), linear_color_stop(rgb(0x06080c), 1.)))
+        .child(div().absolute().inset_0().rounded(px(radius)).border_1().border_color(accent.opacity(0.13)))
+        .child(icon(name, size_px * 0.36, accent))
+        .child(canvas(|_, _, _| (), |b, _, window, _| TILES.with_borrow_mut(|v| v.push((b, window.content_mask())))).absolute().inset_0().size_full())
 }
 
-/// A hairline between two columns that fades out at both ends.
-fn seam() -> Div {
-    let half = |a: f32, b: f32| div().flex_1().w_full().bg(linear_gradient(180., linear_color_stop(ink(a), 0.), linear_color_stop(ink(b), 1.)));
-    div().absolute().top_0().w(px(1.)).h_full().flex().flex_col().child(half(0.0, 0.13)).child(half(0.13, 0.0))
+/// Colour at the lower end of the panels.
+const PANEL_FOOT: Rgba = Rgba { r: 0.053, g: 0.060, b: 0.073, a: 1.0 };
+
+/// The ground of the panels on both sides: a little light from above that sinks into the dark.
+fn panel() -> Div {
+    div().relative().rounded(px(16.)).bg(linear_gradient(180., linear_color_stop(rgb(0x171b22), 0.), linear_color_stop(PANEL_FOOT, 1.)))
 }
 
 /// The line below a row, starting where its text does.
@@ -246,6 +276,18 @@ fn lead(ix: usize, no: String, current: bool, playing: bool, accent: Hsla) -> Di
                 .group_hover("row", |s| s.visible())
                 .child(icon(if current && playing { "pause" } else { "play" }, 14., ink(TEXT))),
         )
+}
+
+/// A picture that offers to play what it stands for when the pointer is over its row.
+fn playable(pic: Div, size_px: f32, radius: f32, group: &'static str, on: bool, playing: bool, accent: Hsla) -> Div {
+    let plate = || div().absolute().inset_0().rounded(px(radius)).bg(black().opacity(0.52)).flex().items_center().justify_center();
+    div()
+        .relative()
+        .size(px(size_px))
+        .flex_none()
+        .child(pic)
+        .when(on, |d| d.child(plate().group_hover(group, |s| s.invisible()).child(bars("", accent, playing))))
+        .child(plate().invisible().group_hover(group, |s| s.visible()).child(icon(if on && playing { "pause" } else { "play" }, size_px * 0.42, white())))
 }
 
 /// What the player shows, wherever the song comes from.
@@ -328,6 +370,32 @@ impl Shell {
         canvas(move |b, _, _| { map.borrow_mut().insert(d, b); }, |_, _, _, _| ()).absolute().inset_0().size_full()
     }
 
+    /// The edge of a panel, which can be pulled. A double click brings the usual width back.
+    fn edge(&self, d: Drag, cx: &mut Cx) -> Stateful<Div> {
+        let held = self.drag == Some(d);
+        div()
+            .id(if d == Drag::Library { "edge-left" } else { "edge-right" })
+            .group("edge")
+            .absolute()
+            .top_0()
+            .h_full()
+            .w(px(14.))
+            .flex()
+            .justify_center()
+            .items_center()
+            .cursor_col_resize()
+            .child(div().w(px(3.)).h(px(56.)).rounded_full().bg(if held { self.accent() } else { ink(0.0) }).group_hover("edge", |s| s.bg(ink(0.35))))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                if e.click_count == 2 {
+                    if d == Drag::Library { this.state.panels.0 = 0.0 } else { this.state.panels.1 = 0.0 }
+                    this.dirty = true;
+                } else {
+                    this.drag = Some(d);
+                }
+                cx.notify();
+            }))
+    }
+
     fn window_buttons(&self) -> Div {
         let b = |id: &'static str, name: &str, area| {
             div()
@@ -339,7 +407,8 @@ impl Shell {
                 .justify_center()
                 .rounded(px(10.))
                 .hover(|s| s.bg(if id == "w-close" { rgb(0xc8412f).into() } else { ink(0.12) }))
-                .window_control_area(area)
+                .relative()
+                .child(grip(area))
                 .child(icon(name, 16., ink(0.8)))
         };
         div()
@@ -372,7 +441,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .window_control_area(WindowControlArea::Drag)
+                    .relative()
+                    .child(grip(WindowControlArea::Drag))
                     .child(icon("wave", 22., accent))
                     .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Slipcurrent")),
             )
@@ -419,7 +489,7 @@ impl Shell {
                         .child(icon_btn("n-set", "settings", "Settings", tint(&View::Settings)).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx)))),
                 ),
             )
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().relative().flex_1().h_full().child(grip(WindowControlArea::Drag)))
             .child(self.window_buttons())
     }
 
@@ -548,7 +618,7 @@ impl Shell {
             Shelf::Artists => 2,
         };
         let empty = if self.sp.connected() { "Albums you save on Spotify and music from your computer show up here." } else { "Music from your computer will show up here." };
-        div().relative().w(px(self.side_w.0)).flex_none().h_full().px(px(10.)).pt(px(8.)).flex().flex_col().gap(px(2.)).child(seam().right_0())
+        panel().w(px(self.side_w.0)).flex_none().h_full().px(px(10.)).pt(px(10.)).flex().flex_col().gap(px(2.)).child(self.edge(Drag::Library, cx).right(px(-13.)))
             .child(self.nav_item(0, "home", "Home", View::Home, cx))
             .child(self.nav_item(1, "search", "Search", View::Search, cx))
             .when(!self.sp.connected() || self.sp.unfinished(self.state.spotify_player), |d| {
@@ -585,16 +655,17 @@ impl Shell {
                         uniform_list(
                             ("shelf-list", on),
                             items.len(),
-                            cx.processor(move |this, r: std::ops::Range<usize>, _, cx| r.filter_map(|i| this.shelf_row(i, items.get(i)?.clone(), cx)).collect::<Vec<_>>()),
+                            cx.processor(move |this, r: std::ops::Range<usize>, _, cx| r.filter_map(|i| this.shelf_row(i, items.get(i)?.clone(), false, cx)).collect::<Vec<_>>()),
                         )
                         .size_full()
                         .pb(px(20.)),
                     )
-                    .child(shade(ground(), false, 34.)),
+                    .child(shade(PANEL_FOOT.into(), false, 34.)),
             )
     }
 
-    fn shelf_row(&mut self, i: usize, item: Item, cx: &mut Cx) -> Option<AnyElement> {
+    /// `quick` rows play at once, the others open their page.
+    fn shelf_row(&mut self, i: usize, item: Item, quick: bool, cx: &mut Cx) -> Option<AnyElement> {
         let accent = self.accent();
         let symbol = |name: &str| mark(name, 42., 8., accent);
         let (pic, title, sub, to) = match item {
@@ -639,9 +710,24 @@ impl Shell {
             (View::SpotifyList(a), View::SpotifyList(b)) => a.uri == b.uri,
             (a, b) => a == b,
         };
+        let (now, playing) = (self.is_on(&to), if self.sp.front { self.sp_playing() } else { self.status.playing });
+        let round = if matches!(to, View::Artist(_)) || matches!(&to, View::SpotifyList(l) if l.is_artist()) { 21.0 } else { 8.0 };
+        let (start, eyed) = (to.clone(), if let View::SpotifyList(l) = &to { Some(l.clone()) } else { None });
+        let pic = div()
+            .id(("sh-play", i))
+            .child(playable(pic, 42., round, "shelf", now, playing, accent))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.play_view(&start, cx)
+            }));
         Some(
             div()
                 .id(("sh", i))
+                .group("shelf")
+                .on_hover(cx.listener(move |this, over: &bool, _, _| {
+                    this.eyed = eyed.clone().filter(|_| *over).map(|l| (Eyed::List(l), Instant::now()));
+                }))
+                .active(|s| s.bg(ink(0.10)))
                 .h(px(54.))
                 .w_full()
                 .px(px(8.))
@@ -650,12 +736,50 @@ impl Shell {
                 .gap(px(11.))
                 .rounded(px(12.))
                 .cursor_pointer()
-                .hover(|s| s.bg(ink(0.05)))
+                .hover(|s| s.bg(ink(0.07)))
+                .when(on && !quick, |d| d.bg(linear_gradient(90., linear_color_stop(accent.opacity(0.17), 0.), linear_color_stop(accent.opacity(0.03), 1.))))
                 .child(pic)
-                .child(two_lines(title, sub, if on { self.accent() } else { ink(TEXT) }))
-                .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
+                .child(two_lines(title, sub, if on || now { accent } else { ink(TEXT) }))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| if quick || e.click_count() == 2 { this.play_view(&to, cx) } else { this.go(to.clone(), cx) }))
                 .into_any_element(),
         )
+    }
+
+    /// The songs behind a place in the library.
+    pub(super) fn songs_of(&self, v: &View) -> Vec<Track> {
+        match v {
+            View::Liked => self.state.liked.clone(),
+            View::Songs => self.lib.clone(),
+            View::Playlist(id) => self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.tracks.clone()).unwrap_or_default(),
+            View::Album(key) => self.lib.iter().filter(|t| t.album_key() == *key).cloned().collect(),
+            View::Artist(name) => self.lib.iter().filter(|t| t.artist == *name || t.album_artist == *name).cloned().collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Whether what plays was started from there.
+    fn is_on(&self, v: &View) -> bool {
+        match v {
+            View::SpotifyList(l) => self.sp_from(l),
+            _ if self.sp.front || self.restored || self.current.is_none() => false,
+            v => self.from.as_ref() == Some(v),
+        }
+    }
+
+    /// Plays a list straight from the library. The one that plays already is paused.
+    fn play_view(&mut self, v: &View, cx: &mut Cx) {
+        if self.is_on(v) {
+            return self.toggle(cx);
+        }
+        if let View::SpotifyList(l) = v {
+            return self.sp_play_now(l, cx);
+        }
+        let all = self.songs_of(v);
+        if all.is_empty() {
+            return self.go(v.clone(), cx);
+        }
+        self.play_list(all, 0, cx);
+        self.from = Some(v.clone());
     }
 
     // ---- track rows ------------------------------------------------------
@@ -706,6 +830,11 @@ impl Shell {
             .relative()
             .child(rule(if numbered { 46. } else { 100. }))
             .hover(|s| s.bg(ink(0.05)))
+            .active(|s| s.bg(ink(0.10)))
+            .on_hover(cx.listener({
+                let t = t.clone();
+                move |this, over: &bool, _, _| this.eyed = over.then(|| (Eyed::Song(Box::new(t.clone())), Instant::now()))
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.current.as_ref().is_some_and(|c| c.id == t1.id) && !this.restored {
                     this.sp_leave();
@@ -714,6 +843,7 @@ impl Shell {
                     let l = (*this.list).clone();
                     let ix = l.iter().position(|x| x.id == t1.id).unwrap_or(0).max(if l.get(ix).is_some_and(|x| x.id == t1.id) { ix } else { 0 });
                     this.play_list(l, ix, cx);
+                    this.from = Some(this.view.clone());
                 }
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -830,7 +960,6 @@ impl Shell {
         let cover = self.cover(cover);
         let w = self.fit().1;
         let group = SharedString::from(format!("{}{}", id.0, id.1));
-        let accent = self.accent();
         div()
             .id(id)
             .group(group.clone())
@@ -864,7 +993,7 @@ impl Shell {
                     )
                 }),
             )
-            .child(div().mt(px(10.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(if on { accent } else { ink(TEXT) }).child(title.to_string()))
+            .child(div().mt(px(10.)).truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(if on { self.accent() } else { ink(TEXT) }).child(title.to_string()))
             .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub.to_string()))
             .on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
     }
@@ -1462,9 +1591,11 @@ impl Shell {
         for (on, name) in [
             (dsp.correction().is_some(), "headphones"),
             (dsp.eq_active(), "tone"),
+            (dsp.depth > 0.0, "deep bass"),
+            (dsp.space != Space::Off, "spatial audio"),
             (dsp.width > 0.0, "width"),
             (dsp.boost > 0.0, "loudness"),
-            (dsp.crossfeed, "crossfeed"),
+            (dsp.crossfeed && dsp.space == Space::Off, "crossfeed"),
             (dsp.replay_gain, "levelling"),
             (dsp.crossfade > 0.0, "crossfade"),
             (dsp.full && dsp.volume_gain() != 1.0, "fuller quiet"),
@@ -1509,6 +1640,7 @@ impl Shell {
             ("Treble", (d.tone[2] / 16.0 + 0.5) as f32, db(d.tone[2])),
             ("Width", d.width as f32, pct(d.width)),
             ("Loudness", d.boost as f32, pct(d.boost)),
+            ("Deep bass", d.depth as f32, pct(d.depth)),
         ];
         let accent = self.accent();
         const TALL: f32 = 168.0;
@@ -1549,7 +1681,8 @@ impl Shell {
                                 match i {
                                     0..3 => d.tone[i] = 0.0,
                                     3 => d.width = 0.0,
-                                    _ => d.boost = 0.0,
+                                    4 => d.boost = 0.0,
+                                    _ => d.depth = 0.0,
                                 }
                                 this.push_dsp();
                                 cx.notify();
@@ -1560,20 +1693,20 @@ impl Shell {
                 )
                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(name))
         });
-        const MIXES: [(&str, [f64; 3], f64, f64); 7] = [
-            ("Off", [0.0; 3], 0.0, 0.0),
-            ("Deep bass", [7.0, 0.0, 0.5], 0.0, 0.3),
-            ("Club", [6.0, -1.0, 3.0], 0.25, 0.6),
-            ("Vocals", [-2.0, 4.0, 1.0], 0.0, 0.2),
-            ("Bright", [0.0, 0.5, 5.0], 0.0, 0.2),
-            ("Wide", [1.5, 0.0, 1.5], 0.8, 0.3),
-            ("Quiet hours", [4.0, 1.5, 3.0], 0.0, 0.9),
+        const MIXES: [(&str, [f64; 3], f64, f64, f64); 7] = [
+            ("Off", [0.0; 3], 0.0, 0.0, 0.0),
+            ("Heavy bass", [7.0, 0.0, 0.5], 0.0, 0.3, 0.5),
+            ("Club", [6.0, -1.0, 3.0], 0.25, 0.6, 0.3),
+            ("Vocals", [-2.0, 4.0, 1.0], 0.0, 0.2, 0.0),
+            ("Bright", [0.0, 0.5, 5.0], 0.0, 0.2, 0.0),
+            ("Wide", [1.5, 0.0, 1.5], 0.8, 0.3, 0.0),
+            ("Quiet hours", [4.0, 1.5, 3.0], 0.0, 0.9, 0.4),
         ];
-        let mixes = MIXES.iter().enumerate().map(|(i, (name, tone, width, boost))| {
-            let on = d.tone == *tone && d.width == *width && d.boost == *boost;
+        let mixes = MIXES.iter().enumerate().map(|(i, (name, tone, width, boost, depth))| {
+            let on = d.tone == *tone && d.width == *width && d.boost == *boost && d.depth == *depth;
             Self::segment(("mix", i), name, on).on_click(cx.listener(move |this, _, _, cx| {
                 let d = &mut this.state.dsp;
-                (d.tone, d.width, d.boost) = (*tone, *width, *boost);
+                (d.tone, d.width, d.boost, d.depth) = (*tone, *width, *boost, *depth);
                 this.push_dsp();
                 cx.notify();
             }))
@@ -1584,6 +1717,96 @@ impl Shell {
             .gap(px(18.))
             .child(div().flex().flex_wrap().gap(px(8.)).children(mixes))
             .child(div().flex().gap(px(14.)).children(knobs))
+    }
+
+    /// Ten bands on one curve. Below it hangs dust that jumps where the music is loud.
+    fn equalizer(&self, cx: &mut Cx) -> Div {
+        const TALL: f32 = 210.0;
+        let d = &self.state.dsp;
+        let (accent, shape, on) = (self.accent(), self.eq_shape(), d.eq_on);
+        let presets = EQ_PRESETS.iter().enumerate().map(|(i, (name, eq))| {
+            let is = if i == 0 { !on || d.eq == [0.0; 10] } else { on && d.eq == *eq };
+            Self::segment(("eq-set", i), name, is).on_click(cx.listener(move |this, _, _, cx| {
+                (this.state.dsp.eq, this.state.dsp.eq_on) = (*eq, true);
+                this.push_dsp();
+                cx.notify();
+            }))
+        });
+        let bands = EQ_FREQS.iter().enumerate().map(|(i, f)| {
+            let g = d.eq[i];
+            div()
+                .id(("eq", i))
+                .group("band")
+                .relative()
+                .flex_1()
+                .h_full()
+                .cursor_pointer()
+                .child(self.measure(Drag::Eq(i)))
+                .child(div().absolute().left(relative(0.5)).ml(px(-0.5)).top_0().w(px(1.)).h_full().bg(ink(0.05)).group_hover("band", |s| s.bg(ink(0.18))))
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .top(relative(0.5 - (g / 28.0) as f32))
+                        .ml(px(-7.))
+                        .mt(px(-7.))
+                        .size(px(14.))
+                        .rounded_full()
+                        .bg(if on { white() } else { ink(0.45) })
+                        .shadow_md(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .text_color(ink(SOFT))
+                        .child(if *f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") }),
+                )
+                .child(div().absolute().top(px(6.)).w_full().flex().justify_center().text_size(px(11.5)).text_color(ink(TEXT)).invisible().group_hover("band", |s| s.visible()).child(if g == 0.0 { "0".to_string() } else { format!("{g:+.1}") }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.state.dsp.eq[i] = 0.0;
+                        this.push_dsp();
+                        cx.notify();
+                    } else {
+                        this.start_drag(Drag::Eq(i), e.position, cx)
+                    }
+                }))
+        });
+        let line = canvas(|_, _, _| (), move |b, _, window, _| {
+            FIELD.set(Some((b, window.content_mask())));
+            let zero = b.center().y;
+            window.paint_quad(fill(Bounds::from_corners(point(b.left(), zero), point(b.right(), zero + px(1.))), ink(0.10)));
+            let mut path = PathBuilder::stroke(px(2.));
+            for (i, y) in shape.iter().enumerate() {
+                let at = point(b.left() + b.size.width * (i as f32 / (shape.len() - 1) as f32), b.top() + b.size.height * (1.0 - y));
+                if i == 0 { path.move_to(at) } else { path.line_to(at) }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, accent);
+            }
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(div().flex().flex_wrap().gap(px(8.)).children(presets))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(TALL))
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .bg(linear_gradient(180., linear_color_stop(rgb(0x10151d), 0.), linear_color_stop(rgb(0x090b0f), 1.)))
+                    .child(line.absolute().inset_0().size_full())
+                    .child(div().absolute().inset_0().flex().children(bands)),
+            )
+            .child(note("Pull the points, double click to reset one. The line is what you hear, with Bass, Vocals and Treble from above included. Nothing clips."))
     }
 
     fn balance(&self, cx: &mut Cx) -> Div {
@@ -1643,36 +1866,6 @@ impl Shell {
                         this.push_output();
                         cx.notify();
                     }))
-            })
-            .collect();
-
-        let bands: Vec<_> = EQ_FREQS
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                let g = dsp.eq[i];
-                let frac = (g / 24.0) as f32;
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().text_size(px(12.)).text_color(ink(SOFT)).child(if g == 0.0 { "0".into() } else { format!("{g:+.1}") }))
-                    .child(
-                        div()
-                            .id(("eq", i))
-                            .relative()
-                            .w(px(34.))
-                            .h(px(150.))
-                            .cursor_pointer()
-                            .child(self.measure(Drag::Eq(i)))
-                            .child(div().absolute().left(px(15.)).top_0().w(px(4.)).h_full().rounded_full().bg(ink(0.12)))
-                            .child(div().absolute().left(px(15.)).w(px(4.)).rounded_full().bg(accent).top(relative(if frac > 0.0 { 0.5 - frac } else { 0.5 })).h(relative(frac.abs())))
-                            .child(div().absolute().left(px(9.)).top(relative(0.5 - frac)).mt(px(-8.)).size(px(16.)).rounded_full().bg(white()).shadow_md())
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| this.start_drag(Drag::Eq(i), e.position, cx))),
-                    )
-                    .child(div().text_size(px(12.)).text_color(ink(SOFT)).child(if *f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") }))
             })
             .collect();
 
@@ -1750,6 +1943,26 @@ impl Shell {
                     .child(self.tuning(cx)),
             )
             .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().flex().items_center().justify_between().child(section("Equalizer")).child(switch("sw-eq", dsp.eq_on).on_click(cx.listener(|this, _, _, cx| {
+                        this.state.dsp.eq_on ^= true;
+                        this.push_dsp();
+                        cx.notify();
+                    }))))
+                    .child(self.equalizer(cx)),
+            )
+            .child(group("Spatial audio").child(choice(
+                "Speakers in front of you",
+                "Made for headphones. The music leaves your head and plays from two speakers in a room. Voices stay clear in the middle.",
+                Self::segmented(self.accent(), "space", 72., SPACES.iter().map(|s| s.0).collect(), SPACES.iter().position(|s| s.1 == dsp.space), cx, |this, i, _| {
+                    this.state.dsp.space = SPACES[i].1;
+                    this.push_dsp();
+                }),
+            )))
+            .child(
                 group("Output")
                     .child(self.option(
                         "Exclusive mode",
@@ -1795,7 +2008,7 @@ impl Shell {
                     ))
                     .child(self.option(
                         "Crossfeed",
-                        "Blends a little of each channel into the other, as with speakers. Easier on the ears with wide old recordings.",
+                        if dsp.space == Space::Off { "Blends a little of each channel into the other, as with speakers. Easier on the ears with wide old recordings." } else { "Spatial audio already takes care of this." },
                         switch("sw-cf", dsp.crossfeed).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.crossfeed ^= true;
                             this.push_dsp();
@@ -1835,25 +2048,6 @@ impl Shell {
                         })),
                     ))
                     .child(self.option("Balance", "Double-click to centre.", self.balance(cx))),
-            )
-            .child(
-                group("Fine tuning")
-                    .child(self.option(
-                        "Ten-band equalizer",
-                        "Adds to the sliders above, ±12 dB per band. Headroom is set automatically to avoid clipping.",
-                        switch("sw-eq", dsp.eq_on).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.dsp.eq_on ^= true;
-                            this.push_dsp();
-                            cx.notify();
-                        })),
-                    ))
-                    .when(dsp.eq_on, |d| {
-                        d.child(div().flex().max_w(px(680.)).children(bands)).child(div().flex().child(pill("eq-flat", None, "Reset", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.dsp.eq = [0.0; 10];
-                            this.push_dsp();
-                            cx.notify();
-                        }))))
-                    }),
             )
             .into_any_element()
     }
@@ -2034,32 +2228,27 @@ impl Shell {
     fn side_panel(&mut self, side: Side, cx: &mut Cx) -> Div {
         let body = match side {
             Side::Queue if self.sp.front => self.sp_queue(cx),
+            Side::Queue if self.state.queue.is_empty() => self.nothing_yet(cx),
             Side::Queue => {
                 let pos = self.state.queue_pos;
-                let n = self.state.queue.len().saturating_sub(pos);
-                let more = self.state.queue.len() > pos + 1;
+                let left = self.state.queue.len().saturating_sub(pos + 1);
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(8.))
+                    .children(self.now_tile(cx))
                     .child(
-                        div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section("Now playing")),
+                        div().mt(px(4.)).h(px(34.)).pl(px(6.)).flex().flex_none().items_center().justify_between().child(section("Next up")).when(left > 0, |d| {
+                            d.child(icon_btn("clear-q", "trash", "Clear next up", ink(0.75)).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))))
+                        }),
                     )
-                    .when(n == 0, |d| d.child(note("Your queue is empty. Play something and what's next will show up here.")))
-                    .children(self.queue_row(pos, cx))
-                    .when(more, |d| 
-                        d.child(
-                            div().mt(px(8.)).h(px(34.)).pl(px(6.)).flex().flex_none().items_center().justify_between().child(section("Next up")).child(
-                                icon_btn("clear-q", "trash", "Clear next up", ink(0.75)).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))),
-                            ),
-                        )
-                    )
+                    .when(left == 0, |d| d.child(div().px(px(6.)).child(note("This is the last song. Add more with a right-click on any song."))))
                     .child(
                         uniform_list(
                             "queue",
-                            n.saturating_sub(1),
+                            left,
                             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                                 range.filter_map(|i| this.queue_row(pos + 1 + i, cx)).collect::<Vec<_>>()
                             }),
@@ -2079,13 +2268,11 @@ impl Shell {
                 .child(self.lyrics_view(16., cx))
                 .into_any_element(),
         };
-        div()
-            .relative()
-            .rounded(px(14.))
-            .bg(ink(0.04))
+        panel()
             .w(px(self.side_w.1))
             .flex_none()
             .h_full()
+            .child(self.edge(Drag::Queue, cx).left(px(-13.)))
             .child(
                 div()
                     .relative()
@@ -2096,8 +2283,97 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(body)
-                    .child(shade(rgb(0x16171a).into(), false, 40.).rounded_b(px(14.))),
+                    .child(shade(PANEL_FOOT.into(), false, 40.).rounded_b(px(16.))),
             )
+    }
+
+    /// The song that plays, with its cover as large as the panel allows.
+    pub(super) fn now_tile(&mut self, cx: &mut Cx) -> Option<AnyElement> {
+        let c = self.now_card()?;
+        let side = (self.side_w.1 - 24.0).min(self.room.h * 0.40);
+        let key = SharedString::from(format!("tile-{}", c.id));
+        let cover = art(c.cover.clone(), &c.key, side, if self.sp.front { 8. } else { 12. }, true);
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .id("now-tile")
+                        .group("now-tile")
+                        .relative()
+                        .mx_auto()
+                        .size(px(side))
+                        .cursor_pointer()
+                        .child(arrive(cover, key.clone(), 360, 8.))
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(10.))
+                                .bottom(px(10.))
+                                .size(px(34.))
+                                .rounded_full()
+                                .bg(black().opacity(0.62))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .invisible()
+                                .group_hover("now-tile", |s| s.visible())
+                                .child(icon("expand", 18., white())),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.go(View::NowPlaying, cx))),
+                )
+                .child(
+                    div()
+                        .px(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().text_size(px(17.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(c.title))
+                                .child(div().truncate().text_size(px(13.)).text_color(ink(SOFT)).child(c.artist)),
+                        )
+                        .child(self.like_btn("tile-like", c.liked, 19., cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Before the first song: a record made of dust, and a few things that start with one click.
+    fn nothing_yet(&mut self, cx: &mut Cx) -> AnyElement {
+        let room = (((self.room.h - 330.0) / 54.0) as usize).clamp(2, 7);
+        let mut quick: Vec<Item> = vec![];
+        if self.sp.connected() {
+            quick.push(Item::SpLiked);
+            quick.extend(self.sp.lib.lists.iter().cloned().map(Item::Sp));
+        }
+        if !self.state.liked.is_empty() {
+            quick.push(Item::Liked);
+        }
+        if !self.lib.is_empty() {
+            quick.push(Item::Files);
+        }
+        quick.extend((0..self.state.playlists.len()).filter(|i| !self.state.playlists[*i].tracks.is_empty()).map(Item::Playlist));
+        quick.extend((0..self.albums.len()).map(Item::Album));
+        quick.truncate(room);
+        let rows: Vec<_> = quick.into_iter().enumerate().filter_map(|(i, q)| self.shelf_row(10_000 + i, q, true, cx)).collect();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(div().relative().flex_none().w_full().h(px(170.)).child(self.measure(Drag::Disc)))
+            .child(div().flex_none().flex().justify_center().child(section("Drop the needle")))
+            .child(
+                div().flex_none().mt(px(4.)).mb(px(16.)).px(px(12.)).flex().justify_center().text_center().child(note(if rows.is_empty() { "Your first song will show up here." } else { "One click and it plays." })),
+            )
+            .children(rows)
+            .into_any_element()
     }
 
     fn queue_row(&mut self, ix: usize, cx: &mut Cx) -> Option<AnyElement> {
@@ -2111,7 +2387,6 @@ impl Shell {
                 .id(("q", ix))
                 .relative()
                 .group("queue-row")
-                .when(!now, |d| d.child(rule(60.)))
                 .w_full()
                 .h(px(56.))
                 .px(px(8.))
@@ -2120,8 +2395,13 @@ impl Shell {
                 .gap(px(10.))
                 .rounded(px(CORNER))
                 .cursor_pointer()
-                .map(|d| if now { d } else { d.hover(|s| s.bg(ink(0.07))) })
-                .child(art(cover, &t.album_key(), 42., 7., false))
+                .hover(|s| s.bg(ink(0.07)))
+                .active(|s| s.bg(ink(0.13)))
+                .on_hover(cx.listener({
+                    let t = t.clone();
+                    move |this, over: &bool, _, _| this.eyed = over.then(|| (Eyed::Song(Box::new(t.clone())), Instant::now()))
+                }))
+                .child(playable(art(cover, &t.album_key(), 42., 7., false), 42., 7., "queue-row", now && !self.sp.front, self.status.playing, accent))
                 .child(
                     div()
                         .flex_1()
@@ -2173,40 +2453,82 @@ impl Shell {
         )
     }
 
-    fn lyrics_view(&self, text: f32, cx: &mut Cx) -> AnyElement {
+    /// The words of the song. Timed ones glide along with the music and can be clicked.
+    fn lyrics_view(&mut self, text: f32, cx: &mut Cx) -> AnyElement {
         let Some(l) = &self.lyrics else {
-            return note("No lyrics for this song. Slipcurrent reads them from an .lrc file next to the song, or from its tags.").into_any_element();
+            return div().px(px(6.)).child(note("No lyrics for this song. Slipcurrent reads them from an .lrc file next to the song, or from its tags.")).into_any_element();
         };
         let pos = self.status.position;
         let now = l.lines.iter().rposition(|x| x.0.is_some_and(|t| t <= pos + 0.15));
         let timed = l.lines.first().is_some_and(|x| x.0.is_some());
-        // Timed text keeps the current line near the top; plain text just scrolls.
-        let from = if timed { now.unwrap_or(0).saturating_sub(2) } else { 0 };
+        let lines = l.lines.clone();
+        let roll = self.lyrics_roll.clone();
+        let high = f32::from(roll.bounds().size.height);
+        if timed && self.lyrics_held.is_none_or(|t| t.elapsed() > Duration::from_secs(4))
+            && let Some(line) = roll.bounds_for_item(now.unwrap_or(0))
+        {
+            // The line being sung comes to rest in the upper third.
+            let (most, was) = (f32::from(roll.max_offset().y), f32::from(roll.offset().y));
+            let to = -(f32::from(line.center().y - roll.bounds().top()) - high * 0.32).clamp(0.0, most.max(0.0));
+            let dt = self.lyrics_at.elapsed().as_secs_f32();
+            // After a while out of sight it starts in the right place.
+            let k = if dt > 1.0 { 1.0 } else { 1.0 - (-dt.min(0.05) * 7.0).exp() };
+            let y = if (to - was).abs() < 0.5 { to } else { was + (to - was) * k };
+            roll.set_offset(point(px(0.), px(y)));
+            self.flowing |= y != to;
+        }
+        self.lyrics_at = Instant::now();
         div()
-            .id("lyrics")
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(text * 0.55))
-            .children(l.lines.iter().enumerate().skip(from).map(|(i, (at, line))| {
-                let on = !timed || Some(i) == now;
-                let at = *at;
+            .child(
                 div()
-                    .id(("ly", i))
-                    .text_size(px(text))
-                    .line_height(px(text * 1.35))
-                    .font_weight(if on && timed { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                    .text_color(ink(if on { TEXT } else { FAINT }))
-                    .child(if line.is_empty() { " ".to_string() } else { line.clone() })
-                    .when_some(at, |d, t| {
-                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                            this.seek(t);
-                            cx.notify();
-                        }))
-                    })
-            }))
+                    .id("lyrics")
+                    .track_scroll(&roll)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.lyrics_held = Some(Instant::now());
+                        cx.notify();
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(text * 0.62))
+                    .py(px(26.))
+                    .when(timed, |d| d.pb(px((high * 0.66).max(60.0))))
+                    .children(lines.into_iter().enumerate().map(|(i, (at, line))| {
+                        // Lines fade the further they are from the one being sung.
+                        let far = now.map_or(i + 1, |n| i.abs_diff(n));
+                        let light = match far {
+                            _ if !timed => 0.88,
+                            0 => 1.0,
+                            1 => 0.50,
+                            2 => 0.36,
+                            _ => 0.24,
+                        };
+                        div()
+                            .id(("ly", i))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .px(px(6.))
+                            .text_size(px(text))
+                            .line_height(px(text * 1.35))
+                            .font_weight(if timed { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                            .child(if line.is_empty() { if timed { "♪".to_string() } else { " ".into() } } else { line })
+                            .when_some(at, |d, t| {
+                                d.cursor_pointer().hover(|s| s.bg(ink(0.06))).on_click(cx.listener(move |this, _, _, cx| {
+                                    this.lyrics_held = None;
+                                    this.seek(t);
+                                    cx.notify();
+                                }))
+                            })
+                            .with_spring(("ly-on", i), spring().to(light).with_epsilon(0.002), |d, v| d.text_color(ink(v.clamp(0.0, 1.0))).ml(px(16.0 * (v - 0.5).clamp(0.0, 0.5))))
+                    })),
+            )
             .into_any_element()
     }
 
@@ -2407,7 +2729,7 @@ impl Shell {
                     )
                     .child(self.like_btn("like-now", c.liked, 18., cx))
             }
-            None => note("Pick something to play").flex().items_center(),
+            None => note(if self.sp.front { "Starting…" } else { "Pick something to play" }).flex().items_center(),
         };
         let (a, b) = self.times();
         let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
@@ -2690,8 +3012,18 @@ impl Render for Shell {
         self.window_w = view.width;
         let full = self.view == View::NowPlaying;
         let side = self.side.filter(|_| !full);
-        self.side_w = if vw < 1200.0 { (216.0, 250.0) } else { (270.0, 300.0) };
+        let usual = if vw < 1200.0 { (216.0, 250.0) } else { (270.0, 300.0) };
+        let own = self.state.panels;
+        let left = if own.0 > 0.0 { own.0 } else { usual.0 }.min(vw * 0.30);
+        // The middle keeps enough room for a page.
+        let right = if own.1 > 0.0 { own.1 } else { usual.1 }.min((vw - left - 440.0 - SEAM * 4.0).max(230.0));
+        self.side_w = (left, right);
         BARS.with_borrow_mut(|v| v.clear());
+        TILES.with_borrow_mut(|v| v.clear());
+        FIELD.set(None);
+        self.flowing = false;
+        self.tracks_bounds.borrow_mut().remove(&Drag::Disc);
+        GRIPS.with_borrow_mut(|v| v.clear());
         let middle = vw - SEAM * 3.0 - self.side_w.0 - if side.is_some() { self.side_w.1 + SEAM } else { 0.0 };
         self.page_w = middle - PAD * 2.0 - 2.0;
         let scale = window.scale_factor();
@@ -2702,7 +3034,7 @@ impl Render for Shell {
             // The head stands at the right end of the greeting.
             let high = vh - y - SEAM - DOCK;
             let tall = (high * 0.53).clamp(260.0, 480.0).min(self.page_w * 0.56);
-            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, head: (middle - PAD - tall * 0.36, tall) })
+            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, head: (middle - PAD - tall * 0.40, tall) })
         };
 
         let body = if full {
@@ -2720,7 +3052,7 @@ impl Render for Shell {
                         .child(div().size(px(42.)).flex().items_center().justify_center().child(div().child(
                             icon_btn("back", "down", "Close full view", ink(0.9)).on_click(cx.listener(|this, _, _, cx| if this.history.is_empty() { this.go(View::Home, cx) } else { this.back(cx) })),
                         )))
-                        .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+                        .child(div().relative().flex_1().h_full().child(grip(WindowControlArea::Drag)))
                         .child(self.window_buttons()),
                 )
                 .child(arrive(div().relative().flex_1().min_h_0().flex().flex_col().child(np), "stage-in", 420, 26.))
@@ -2745,6 +3077,9 @@ impl Render for Shell {
                 .child(self.capsule(vw > 1180.0, cx))
         };
 
+        if self.flowing {
+            window.request_animation_frame();
+        }
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -2831,7 +3166,7 @@ impl Render for Frame {
         let full = self.shell.read(cx).view == View::NowPlaying;
         let floor = self.floor.as_ref().filter(|_| full).map(|f| picture(f.0.clone(), all, all));
         let before = self.before.as_ref().filter(|_| full).zip(fade).map(|(b, k)| div().absolute().inset_0().size_full().opacity(1.0 - k * k * (3.0 - 2.0 * k)).child(picture(b.0.clone(), all, all)));
-        let (hills, line, ring, dock, time) = self.shell.update(cx, |s, _| {
+        let (hills, line, ring, dock, disc, tiles, time) = self.shell.update(cx, |s, _| {
             s.seen = true;
             for old in s.spent.drain(..) {
                 window.drop_image(old).ok();
@@ -2860,7 +3195,11 @@ impl Render for Frame {
                 let at = Bounds::new(point(px(0.), view.height - px(DOCK)), size(view.width, px(DOCK)));
                 picture(img, at, at)
             });
-            (hills, line, ring, dock, s.waves.clock())
+            let clear = s.dialog.is_none() && s.menu.is_none();
+            let disc = s.waves.disc().zip(s.tracks_bounds.borrow().get(&Drag::Disc).copied()).filter(|_| clear).map(|(img, at)| picture(img, at, at));
+            let mut tiles: Vec<_> = if clear { TILES.with_borrow(|v| v.iter().filter_map(|(at, mask)| Some((s.waves.tile(f32::from(at.size.width).round() as u32)?, *at, mask.clone()))).collect()) } else { vec![] };
+            tiles.extend(FIELD.with_borrow(|f| f.clone()).zip(s.waves.field()).filter(|_| clear).map(|((at, mask), img)| (img, at, mask)));
+            (hills, line, ring, dock, disc, tiles, s.waves.clock())
         });
         div()
             .relative()
@@ -2874,8 +3213,15 @@ impl Render for Frame {
             .children(dock)
             .child(self.shell.clone().cached(StyleRefinement::default().absolute().inset_0().size_full()))
             .children(line)
+            .children(disc)
             .child(
-                canvas(|_, _, _| (), move |_, _, window, _| {
+                canvas(|_, window, _| GRIPS.with_borrow(|v| v.iter().map(|(area, b)| (*area, window.insert_hitbox(*b, HitboxBehavior::Normal))).collect::<Vec<_>>()), move |_, grips, window, _| {
+                    for (area, place) in grips {
+                        window.insert_window_control_hitbox(area, place);
+                    }
+                    for (img, at, mask) in tiles {
+                        window.with_content_mask(Some(mask), |window| window.paint_image(at, at, Corners::default(), img, 0, false).ok());
+                    }
                     for (b, mask, color) in BARS.with_borrow(|v| v.clone()) {
                         window.with_content_mask(Some(mask), |window| paint_bars(b, color, Some(time), window));
                     }

@@ -142,6 +142,8 @@ pub struct State {
     pub show_mp3: bool,
     /// The whole window follows the cover, not only the full player.
     pub tinted: bool,
+    /// Widths of the library and the queue, 0 for the usual ones.
+    pub panels: (f32, f32),
     /// No moving background.
     pub still: bool,
     pub shuffle: bool,

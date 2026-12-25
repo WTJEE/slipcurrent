@@ -38,7 +38,14 @@ pub(in crate::ui) struct Sp {
     own_id: bool,
     open: Option<String>,
     shown: Option<List>,
+    /// The list that plays.
+    source: Option<String>,
     songs: Fetch<Vec<Song>>,
+    /// Beginnings of lists seen or about to be opened.
+    known: Recent<Page>,
+    warming: Option<String>,
+    /// Play this list as soon as its songs are here.
+    eager: Option<String>,
     total: u32,
     next: Option<u32>,
     more: bool,
@@ -78,6 +85,10 @@ impl Sp {
             open: None,
             shown: None,
             songs: Fetch::Idle,
+            known: Recent(vec![]),
+            source: None,
+            warming: None,
+            eager: None,
             total: 0,
             next: None,
             more: false,
@@ -346,7 +357,39 @@ impl Shell {
                     self.sp_fault(e, cx);
                 }
             }
-            Songs(id, from, r) if self.sp.open.as_ref() == Some(&id) => {
+            Songs(id, from, r) => {
+                if self.sp.warming.as_ref() == Some(&id) {
+                    self.sp.warming = None;
+                }
+                if let Ok(p) = &r
+                    && from == 0
+                {
+                    self.sp.known.put(&id, p.clone());
+                }
+                if self.sp.eager.as_ref() == Some(&id) {
+                    self.sp.eager = None;
+                    match &r {
+                        Ok(p) if from == 0 => {
+                            self.sp_play_songs(&p.songs.clone(), 0, cx);
+                            self.sp.source = Some(id.clone());
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.say(e.to_string()),
+                    }
+                }
+                if let Ok(p) = &r
+                    && from == 0
+                    && self.sp.front
+                    && self.sp.source.as_ref() == Some(&id)
+                    && let Some(n) = self.sp.now.as_mut().filter(|n| n.song.is_none() && !n.shuffle)
+                {
+                    // Started before its songs were known: this is what it began with.
+                    n.song = p.songs.first().cloned();
+                    self.sp_visuals();
+                }
+                if self.sp.open.as_ref() != Some(&id) {
+                    return;
+                }
                 self.sp.more = false;
                 match r {
                     Ok(Page { songs, total, next }) => {
@@ -361,7 +404,6 @@ impl Shell {
                     Err(e) => self.sp.songs = Fetch::Failed(e.to_string()),
                 }
             }
-            Songs(..) => {}
             Found(q, r) => {
                 if let Ok(l) = &r {
                     self.sp.recent.put(&q, l.clone());
@@ -376,6 +418,7 @@ impl Shell {
                 self.sp.liked = Some((uri, on));
                 let n = &mut self.sp.lib.liked;
                 *n = if on { *n + 1 } else { n.saturating_sub(1) };
+                self.sp.known.0.retain(|k| !k.0.is_empty());
                 if self.sp.open.as_deref() == Some("") {
                     // The list on screen, or the one opened next, has to show it.
                     self.sp.open = None;
@@ -416,6 +459,10 @@ impl Shell {
         if s == Stage::Ready {
             self.state.spotify_player = true;
             self.dirty = true;
+            if let Some(c) = self.sp.client.clone() {
+                // Known beforehand, the first song starts one request sooner.
+                std::thread::spawn(move || c.find(&soloist::device_name()));
+            }
             if std::mem::take(&mut self.sp.pending)
                 && let Some(p) = self.sp.last.clone()
             {
@@ -513,15 +560,67 @@ impl Shell {
             return;
         }
         self.sp.open = Some(l.id.clone());
+        self.sp.shown = Some(l.clone());
+        self.sp.more = false;
+        if let Some(p) = self.sp.known.get(&l.id) {
+            (self.sp.songs, self.sp.next, self.sp.total) = (Fetch::Ready(p.songs), p.next, p.total);
+            return;
+        }
         self.sp.songs = Fetch::Loading;
         self.sp.next = None;
         self.sp.total = 0;
-        self.sp.shown = Some(l.clone());
+        if self.sp.warming.as_ref() == Some(&l.id) {
+            // Already on its way.
+            return;
+        }
         let l = l.clone();
         self.sp_ask(move |c| {
             let r = c.songs(&l, 0);
             spotify::Event::Songs(l.id, 0, r)
         });
+    }
+
+    /// Fetches the first songs of a list before it is opened.
+    pub(in crate::ui) fn sp_warm(&mut self, l: &List) {
+        if self.sp.connected() && self.sp.open.as_ref() != Some(&l.id) && self.sp.warming.is_none() && self.sp.known.get(&l.id).is_none() {
+            self.sp.warming = Some(l.id.clone());
+            let l = l.clone();
+            self.sp_ask(move |c| {
+                let r = c.songs(&l, 0);
+                spotify::Event::Songs(l.id, 0, r)
+            });
+        }
+    }
+
+    /// Plays a list from wherever it is shown, without opening it.
+    pub(in crate::ui) fn sp_play_now(&mut self, l: &List, cx: &mut Context<Self>) {
+        let songs = match &self.sp.songs {
+            Fetch::Ready(s) if self.sp.open.as_ref() == Some(&l.id) => Some(s.clone()),
+            _ => self.sp.known.get(&l.id).map(|p| p.songs),
+        };
+        let single = l.uri.is_empty() || l.is_artist();
+        match songs {
+            // Liked songs and artists can only be played song by song.
+            None if single => {
+                self.sp.eager = Some(l.id.clone());
+                let coming = self.sp.warming.as_ref() == Some(&l.id) || self.sp.open.as_ref() == Some(&l.id) && matches!(self.sp.songs, Fetch::Loading);
+                if !coming {
+                    let l = l.clone();
+                    self.sp_ask(move |c| {
+                        let r = c.songs(&l, 0);
+                        spotify::Event::Songs(l.id, 0, r)
+                    });
+                }
+                return;
+            }
+            Some(s) if single => self.sp_play_songs(&s, 0, cx),
+            s => {
+                self.sp_start(Play { context: Some(l.uri.clone()), uris: vec![], at: None, position: 0.0 }, s.and_then(|s| s.into_iter().next()), cx);
+                self.sp_warm(l);
+            }
+        }
+        self.sp.source = Some(l.id.clone());
+        cx.notify();
     }
 
     fn sp_more(&mut self) {
@@ -561,6 +660,7 @@ impl Shell {
 
     /// Hands the player bar back. The two never play at once.
     pub(in crate::ui) fn sp_leave(&mut self) {
+        self.sp.eager = None;
         if self.sp.front {
             self.sp.last = self.sp_again();
             self.sp.front = false;
@@ -592,6 +692,7 @@ impl Shell {
                 return;
             }
         };
+        self.sp.eager = None;
         let old = self.sp.uri();
         let (active, shuffle, repeat) = self.sp.now.as_ref().map_or((false, false, Repeat::Off), |n| (n.active, n.shuffle, n.repeat));
         self.sp_front();
@@ -611,16 +712,25 @@ impl Shell {
         let songs = if let Fetch::Ready(s) = &self.sp.songs { s.clone() } else { vec![] };
         // Spotify can't start liked songs or an artist from a chosen song.
         if l.uri.is_empty() || l.is_artist() && (from.is_some() || !songs.is_empty()) {
-            return self.sp_play_songs(&songs, from.unwrap_or(0), cx);
+            self.sp_play_songs(&songs, from.unwrap_or(0), cx);
+            self.sp.source = Some(l.id.clone());
+            return;
         }
         let first = songs.get(from.unwrap_or(0)).cloned();
         let at = from.and(first.as_ref()).map(|s| s.uri.clone());
         self.sp_start(Play { context: Some(l.uri.clone()), uris: vec![], at, position: 0.0 }, first, cx);
+        self.sp.source = Some(l.id.clone());
+    }
+
+    /// Whether Spotify plays this list.
+    pub(in crate::ui) fn sp_from(&self, l: &List) -> bool {
+        self.sp.front && self.sp.source.as_ref() == Some(&l.id)
     }
 
     fn sp_play_songs(&mut self, songs: &[Song], from: usize, cx: &mut Context<Self>) {
         let Some(first) = songs.get(from).cloned() else { return };
         let uris = songs[from..].iter().take(100).map(|s| s.uri.clone()).collect();
+        self.sp.source = None;
         self.sp_start(Play { context: None, uris, at: None, position: 0.0 }, Some(first), cx);
     }
 
@@ -882,7 +992,7 @@ impl Shell {
             .rounded(px(CORNER))
             .cursor_pointer()
             .relative()
-            .when(ix.is_some(), |d| d.child(rule(92.)))
+            
             .hover(|s| s.bg(ink(0.06)))
             .child(lead(100_000 + ix.unwrap_or(0), ix.map_or(String::new(), |i| (i + 1).to_string()), ix.is_none(), playing, accent))
             .child(art(cover, &s.album, 40., 4., false))
@@ -913,15 +1023,13 @@ impl Shell {
     /// What Spotify plays now and next.
     pub(super) fn sp_queue(&mut self, cx: &mut Cx) -> AnyElement {
         let title = |t: &'static str| div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section(t));
-        let current = self.sp.song().map(|(s, _)| self.sp_queue_row(&s, None, cx));
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(title("Now playing"))
-            .children(current)
+            .children(self.now_tile(cx))
             .child(title("Up next").mt(px(8.)))
             .child(self.sp_next(cx))
             .into_any_element()
@@ -1056,9 +1164,11 @@ impl Shell {
                             this.sp_song_row(ix, s, cx, move |this, cx| this.sp_play_list(&l, Some(ix), cx))
                         })
                         .collect();
-                    if r.end > n && rows > n {
-                        // Reaching the end of the list brings the next part.
+                    // The next part is on its way before the end comes into view.
+                    if r.end + 25 > n && rows > n {
                         this.sp_more();
+                    }
+                    if r.end > n && rows > n {
                         out.push(div().h(px(ROW)).px(px(10.)).flex().items_center().child(note("Loading more…")).into_any_element());
                     }
                     out

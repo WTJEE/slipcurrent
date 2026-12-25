@@ -55,7 +55,7 @@ pub fn save_json<T: serde::Serialize>(name: &str, value: &T) -> std::io::Result<
     let path = data(name);
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-    std::fs::rename(tmp, path)
+    settle(&tmp, &path)
 }
 
 pub fn load_json<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
@@ -66,6 +66,18 @@ pub fn load_json<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
         std::fs::copy(&path, path.with_extension("broken.json")).ok();
         T::default()
     })
+}
+
+/// Gives a finished file its name. Where Windows keeps a program's files apart from everyone
+/// else's, moving can fail and only copying works.
+pub fn settle(part: &Path, dest: &Path) -> std::io::Result<()> {
+    if std::fs::rename(part, dest).is_err() {
+        std::fs::copy(part, dest).inspect_err(|_| {
+            std::fs::remove_file(dest).ok();
+        })?;
+        std::fs::remove_file(part).ok();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

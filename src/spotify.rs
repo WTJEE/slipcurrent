@@ -417,12 +417,21 @@ impl Client {
     }
 
     pub fn home(&self) -> Res<Library> {
-        let me = self.call("GET", "/me", None)?;
+        // All at once: waiting for one after the other takes four times as long.
+        let (me, lists, saved, liked) = std::thread::scope(|s| {
+            let me = s.spawn(|| self.call("GET", "/me", None));
+            let lists = s.spawn(|| self.pages("/me/playlists", 6));
+            let saved = s.spawn(|| self.pages("/me/albums", 6));
+            let liked = self.call("GET", "/me/tracks?limit=50&offset=0", None);
+            let lost = |_| Fault::Other("Spotify couldn't be asked".into());
+            (me.join().map_err(lost), lists.join().map_err(lost), saved.join().map_err(lost), liked)
+        });
+        let me = me??;
         let name = text(&me["display_name"]).or(text(&me["id"])).unwrap_or_default();
-        let lists = self.pages("/me/playlists", 6)?.iter().filter_map(list).collect();
+        let lists = lists??.iter().filter_map(list).collect();
         // The playlists are worth showing even if one of these fails.
-        let saved = self.pages("/me/albums", 6).unwrap_or_default();
-        let liked = self.call("GET", "/me/tracks?limit=50&offset=0", None).unwrap_or_default();
+        let saved = saved.and_then(|r| r).unwrap_or_default();
+        let liked = liked.unwrap_or_default();
         let songs = liked["items"].as_array().into_iter().flatten().map(|i| &i["track"]);
         let mut artists: Vec<List> = vec![];
         for a in saved.iter().map(|i| &i["album"]).chain(songs).filter_map(|v| v["artists"].as_array()).flatten() {
@@ -493,6 +502,11 @@ impl Client {
             *known = pick_device(&self.call("GET", "/me/player/devices", None)?["devices"], name);
         }
         Ok(known.clone())
+    }
+
+    /// Looks the player called `name` up, so that the first song needn't wait for it.
+    pub fn find(&self, name: &str) {
+        self.device(name).ok();
     }
 
     /// Starts music on the player called `name`, which may only just have come online.
@@ -651,6 +665,21 @@ mod tests {
         (url, h)
     }
 
+    /// Answers each path once, in whatever order they are asked for.
+    fn by_path(answers: Vec<(&'static str, &'static str)>) -> (String, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            for _ in 0..answers.len() {
+                let (mut s, _) = l.accept().unwrap();
+                let lines: Vec<String> = BufReader::new(s.try_clone().unwrap()).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).collect();
+                let body = answers.iter().find(|a| lines[0].starts_with(&format!("GET {}", a.0))).expect(&lines[0]).1;
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (url, h)
+    }
+
     fn client(url: &str, valid: bool) -> Client {
         let until = Instant::now() + Duration::from_secs(if valid { 600 } else { 0 });
         Client {
@@ -756,13 +785,13 @@ mod tests {
 
     #[test]
     fn the_library_has_playlists_albums_artists_and_liked_songs() {
-        let (url, h) = server(vec![
-            ("200 OK", "", r#"{"id":"u","display_name":"Me"}"#),
-            ("200 OK", "", r#"{"next":null,"items":[{"id":"p","uri":"spotify:playlist:p","name":"P","owner":{"display_name":"Me"},"items":{"total":3}}]}"#),
-            ("200 OK", "", r#"{"next":null,"items":[{"album":{"id":"a","uri":"spotify:album:a","name":"A","total_tracks":9,"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"}]}}]}"#),
-            ("200 OK", "", r#"{"total":812,"items":[{"track":{"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"},{"id":"2","uri":"spotify:artist:2","name":"Ada"}]}}]}"#),
-            ("200 OK", "", r#"{"total":1,"next":null,"items":[{"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed"}],"duration_ms":1000}]}"#),
-            ("200 OK", "", r#"{"tracks":{"next":"x","items":[
+        let (url, h) = by_path(vec![
+            ("/me ", r#"{"id":"u","display_name":"Me"}"#),
+            ("/me/playlists?", r#"{"next":null,"items":[{"id":"p","uri":"spotify:playlist:p","name":"P","owner":{"display_name":"Me"},"items":{"total":3}}]}"#),
+            ("/me/albums?", r#"{"next":null,"items":[{"album":{"id":"a","uri":"spotify:album:a","name":"A","total_tracks":9,"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"}]}}]}"#),
+            ("/me/tracks?", r#"{"total":812,"items":[{"track":{"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"},{"id":"2","uri":"spotify:artist:2","name":"Ada"}]}}]}"#),
+            ("/albums/a/tracks?", r#"{"total":1,"next":null,"items":[{"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed"}],"duration_ms":1000}]}"#),
+            ("/search?", r#"{"tracks":{"next":"x","items":[
                 {"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed","uri":"spotify:artist:1"}]},
                 {"type":"track","uri":"spotify:track:2","name":"Two","artists":[{"name":"Zed","uri":"spotify:artist:other"}]}]}}"#),
         ]);
@@ -774,7 +803,7 @@ mod tests {
         assert_eq!(c.songs(&l.albums[0], 0).unwrap().songs[0].album, "A");
         let by = c.songs(&l.artists[1], 0).unwrap();
         assert_eq!((by.songs.len(), by.next), (1, Some(10)));
-        assert!(h.join().unwrap()[4].starts_with("GET /albums/a/tracks?"));
+        h.join().unwrap();
     }
 
     #[test]

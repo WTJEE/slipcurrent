@@ -171,7 +171,7 @@ fn write_jpeg(img: &image::DynamicImage, out: &Path) -> Option<String> {
         .ok()?;
     let tmp = out.with_extension(format!("{:?}.tmp", std::thread::current().id()).replace(['(', ')'], ""));
     std::fs::write(&tmp, buf.into_inner()).ok()?;
-    std::fs::rename(&tmp, out).ok()?;
+    crate::paths::settle(&tmp, out).ok()?;
     Some(out.to_string_lossy().into())
 }
 

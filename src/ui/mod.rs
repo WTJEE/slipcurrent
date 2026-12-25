@@ -55,10 +55,22 @@ enum Drag {
     BigSeek,
     /// Only measured: where the lens in the player is.
     Lens,
+    /// The width of the library and of the queue.
+    Library,
+    Queue,
+    /// Only measured: where the record in the empty panel lies.
+    Disc,
     Volume,
     Balance,
     Eq(usize),
     Tone(usize),
+}
+
+/// Something that may be played next.
+#[derive(Clone)]
+enum Eyed {
+    Song(Box<Track>),
+    List(crate::spotify::List),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -175,12 +187,20 @@ pub struct Shell {
     next: Option<(u64, usize, String)>,
     failed: HashSet<String>,
     current: Option<Track>,
+    /// The place in the library the queue came from.
+    from: Option<View>,
     restored: bool,
     status: Status,
 
     wave: Option<Vec<f32>>,
     wave_for: String,
     lyrics: Option<Lyrics>,
+    lyrics_roll: ScrollHandle,
+    /// When the words were last drawn, and when the user last scrolled them.
+    lyrics_at: Instant,
+    lyrics_held: Option<Instant>,
+    /// Something in the interface is still gliding.
+    flowing: bool,
     bands: Vec<f32>,
     tint: String,
     waves: waves::Waves,
@@ -206,6 +226,8 @@ pub struct Shell {
     dialog: Option<Dialog>,
     toast: Option<(String, Instant)>,
     drag: Option<Drag>,
+    /// What the pointer rests on, and since when. After a moment it starts loading.
+    eyed: Option<(Eyed, Instant)>,
     drag_value: f32,
     tracks_bounds: Rc<RefCell<HashMap<Drag, Bounds<Pixels>>>>,
     muted_from: Option<f64>,
@@ -374,12 +396,17 @@ impl Shell {
             current_token: 0,
             next: None,
             failed: HashSet::new(),
+            from: None,
             restored: current.is_some(),
             current,
             status: Status::default(),
             wave: None,
             wave_for: String::new(),
             lyrics: None,
+            lyrics_roll: ScrollHandle::new(),
+            lyrics_at: Instant::now(),
+            lyrics_held: None,
+            flowing: false,
             bands: vec![],
             tint: String::new(),
             waves: waves::Waves::new(waves::BLUE),
@@ -398,6 +425,7 @@ impl Shell {
             dialog: None,
             toast: None,
             drag: None,
+            eyed: None,
             drag_value: 0.0,
             tracks_bounds: Default::default(),
             muted_from: None,
@@ -511,6 +539,14 @@ impl Shell {
         if self.query_due.is_some_and(|t| t <= Instant::now()) {
             self.run_search(cx);
         }
+        if self.eyed.as_ref().is_some_and(|e| e.1.elapsed() > Duration::from_millis(120))
+            && let Some((e, _)) = self.eyed.take()
+        {
+            match e {
+                Eyed::Song(t) => self.warm(&t, 6 << 20, 25),
+                Eyed::List(l) => self.sp_warm(&l),
+            }
+        }
         if self.sleep_at.is_some_and(|t| t <= Instant::now()) {
             self.sleep_at = None;
             self.engine.set_playing(false);
@@ -579,6 +615,13 @@ impl Shell {
         self.waves.colour(tones);
         let dt = self.stepped.elapsed().as_secs_f32().min(0.1);
         self.stepped = Instant::now();
+        self.waves.hear(if known { &self.bands } else { &[] });
+        if place == waves::Place::Stage
+            && let Some(b) = self.tracks_bounds.borrow().get(&Drag::Lens)
+        {
+            let verse = (self.stage_lyrics && !self.sp.front).then(|| self.sung()).flatten();
+            self.waves.aim((b.center().x.into(), b.center().y.into(), f32::from(b.size.width) / 2.0), verse);
+        }
         let mut moved = self.waves.advance(dt, place, self.room, playing, beat, &mut self.spent);
         if self.waves.swell > 0.0 || self.waves.line().is_some() {
             let big = self.view == View::NowPlaying;
@@ -597,6 +640,22 @@ impl Shell {
             let wide = f32::from(self.window_w);
             moved |= self.waves.draw_dock(wide, views::DOCK, self.room.scale, &bands, &mut self.spent);
         }
+        let disc = self.tracks_bounds.borrow().get(&Drag::Disc).copied();
+        match disc {
+            Some(b) => moved |= self.waves.draw_disc(b.size.width.into(), b.size.height.into(), self.room.scale, &mut self.spent),
+            None => self.waves.drop_disc(&mut self.spent),
+        }
+        match views::FIELD.with_borrow(|f| f.as_ref().map(|f| f.0)) {
+            Some(b) => {
+                let curve = self.eq_shape();
+                moved |= self.waves.draw_field(b.size.width.into(), b.size.height.into(), self.room.scale, &curve, &mut self.spent);
+            }
+            None => self.waves.drop_field(&mut self.spent),
+        }
+        let mut sizes: Vec<u32> = views::TILES.with_borrow(|v| v.iter().map(|t| f32::from(t.0.size.width).round() as u32).collect());
+        sizes.sort_unstable();
+        sizes.dedup();
+        moved |= self.waves.draw_tiles(&sizes, self.room.scale, &mut self.spent);
         let lens = self.tracks_bounds.borrow().get(&Drag::Lens).copied().filter(|_| place == waves::Place::Stage);
         match lens {
             Some(b) => {
@@ -612,6 +671,20 @@ impl Shell {
             self.seen = true;
         }
         moved
+    }
+
+    /// The curve of the equalizer as heights, 0.5 where it changes nothing.
+    fn eq_shape(&self) -> Vec<f32> {
+        self.state.dsp.response(120).iter().map(|db| (0.5 + db / 28.0).clamp(0.02, 0.98)).collect()
+    }
+
+    /// Height of the line being sung in the window.
+    fn sung(&self) -> Option<f32> {
+        let l = self.lyrics.as_ref()?;
+        let now = l.lines.iter().rposition(|x| x.0.is_some_and(|t| t <= self.status.position + 0.15))?;
+        let line = self.lyrics_roll.bounds_for_item(now)?;
+        let (y, b) = (line.center().y + self.lyrics_roll.offset().y, self.lyrics_roll.bounds());
+        (y > b.top() && y < b.bottom()).then_some(y.into())
     }
 
     fn on_engine(&mut self, e: Event, cx: &mut Context<Self>) {
@@ -1033,11 +1106,6 @@ impl Shell {
         let ready = |f: &Fetch<Vec<Track>>| if let Fetch::Ready(t) = f { t.clone() } else { vec![] };
         let list = match &self.view {
             View::Popular => ready(&self.popular),
-            View::Songs => self.lib.clone(),
-            View::Liked => self.state.liked.clone(),
-            View::Playlist(id) => self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.tracks.clone()).unwrap_or_default(),
-            View::Album(k) => pick(&|t| t.album_key() == *k),
-            View::Artist(a) => pick(&|t| t.album_artist == *a || t.artist == *a),
             View::Search => {
                 let words: Vec<String> = fold(self.search.read(cx).text()).split_whitespace().map(String::from).collect();
                 let mut own = if words.is_empty() { vec![] } else { pick(&|t| library::matches(t, &words)) };
@@ -1050,7 +1118,7 @@ impl Shell {
                 own
             }
             View::Remote(_) => return,
-            _ => vec![],
+            v => self.songs_of(v),
         };
         self.list = Rc::new(list);
         cx.notify();
@@ -1174,6 +1242,7 @@ impl Shell {
             return;
         }
         self.failed.clear();
+        self.from = None;
         self.state.queue = tracks;
         self.unshuffled = None;
         let mut ix = ix.min(self.state.queue.len() - 1);
@@ -1220,6 +1289,8 @@ impl Shell {
     fn set_current(&mut self, ix: usize) {
         self.current = self.state.queue.get(ix).cloned();
         self.lyrics = None;
+        self.lyrics_held = None;
+        self.waves.kick();
     }
 
     /// Prefers the downloaded copy of a remote track.
@@ -1242,6 +1313,16 @@ impl Shell {
         self.lib.iter().find(|l| {
             l.no == t.no && l.title == t.title && l.album == t.album && matches!(&l.source, Source::Local(p) if p.starts_with(self.download_dir()))
         })
+    }
+
+    /// Starts fetching a song before it is asked for.
+    fn warm(&self, t: &Track, most: u64, secs: u64) {
+        let t = self.playable(t);
+        if !t.is_local()
+            && let Ok(url) = t.url(self.state.server.as_ref())
+        {
+            net::warm(&url, &t.ext, most, secs);
+        }
     }
 
     fn next_index(&self) -> Option<usize> {
@@ -1270,6 +1351,7 @@ impl Shell {
                         r.blend = if joined { 0.0 } else { self.state.dsp.crossfade };
                         self.next = Some((self.token, ix, id));
                         self.engine.set_next(Some(r));
+                        self.warm(&t, u64::MAX, 900);
                     }
                     Err(_) => {
                         self.next = None;
@@ -1631,12 +1713,21 @@ impl Shell {
     // ---- pointer and keyboard --------------------------------------------
 
     fn drag_to(&mut self, d: Drag, at: Point<Pixels>, cx: &mut Context<Self>) {
+        match d {
+            Drag::Library => self.state.panels.0 = (f32::from(at.x) - 12.0).clamp(200.0, 420.0),
+            Drag::Queue => self.state.panels.1 = (f32::from(self.window_w - at.x) - 12.0).clamp(230.0, 480.0),
+            _ => {}
+        }
+        if matches!(d, Drag::Library | Drag::Queue) {
+            self.dirty = true;
+            return cx.notify();
+        }
         let Some(b) = self.tracks_bounds.borrow().get(&d).copied() else { return };
         let x = ((at.x - b.left()) / b.size.width).clamp(0.0, 1.0);
         let y = ((at.y - b.top()) / b.size.height).clamp(0.0, 1.0);
         match d {
             Drag::Seek | Drag::BigSeek => self.drag_value = x,
-            Drag::Lens => {}
+            Drag::Lens | Drag::Library | Drag::Queue | Drag::Disc => {}
             Drag::Balance => {
                 // The middle is easy to hit.
                 let b = ((x as f64 * 2.0 - 1.0) * 20.0).round() / 20.0;
@@ -1645,7 +1736,7 @@ impl Shell {
             }
             Drag::Volume => self.set_volume(x as f64),
             Drag::Eq(i) => {
-                let db = ((0.5 - y as f64) * 24.0 * 2.0).round() / 2.0;
+                let db = ((0.5 - y as f64) * 28.0 * 2.0).round() / 2.0;
                 self.state.dsp.eq[i] = db.clamp(-12.0, 12.0);
                 self.state.dsp.eq_on = true;
                 self.push_dsp();
@@ -1657,7 +1748,8 @@ impl Shell {
                     // The middle is easy to hit.
                     0..3 => d.tone[i] = Some(((up * 2.0 - 1.0) * 8.0 * 2.0).round() / 2.0).filter(|v| v.abs() > 0.5).unwrap_or(0.0),
                     3 => d.width = (up * 20.0).round() / 20.0,
-                    _ => d.boost = (up * 20.0).round() / 20.0,
+                    4 => d.boost = (up * 20.0).round() / 20.0,
+                    _ => d.depth = (up * 20.0).round() / 20.0,
                 }
                 self.push_dsp();
             }

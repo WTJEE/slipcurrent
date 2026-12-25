@@ -152,7 +152,7 @@ fn download(tell: &dyn Fn(Event)) -> Result<(), String> {
     let write = || {
         std::fs::create_dir_all(home())?;
         std::fs::write(&tmp, unpack(&data).map_err(std::io::Error::other)?)?;
-        std::fs::rename(&tmp, exe())
+        crate::paths::settle(&tmp, &exe())
     };
     write().map_err(|e| format!("Couldn't save Spotify's player: {e}"))
 }

@@ -89,6 +89,20 @@ pub struct Waves {
     ring: Option<(Arc<RenderImage>, (u32, u32, u32))>,
     /// Place and length of each fibre around the lens.
     fibres: Vec<(f32, f32)>,
+    /// Loudness from bass to treble, empty when unknown.
+    bands: Vec<f32>,
+    /// The lens in the player (middle and radius), and the height of the line being sung.
+    lens: (f32, f32, f32),
+    verse: (Option<f32>, f32),
+    /// Pushes everything apart for a moment when a new song begins.
+    burst: f32,
+    /// The record in the empty panel, how long it still turns, and how far it has turned.
+    disc: Option<(Arc<RenderImage>, (usize, usize, u32))>,
+    spin: (f32, f32),
+    /// Dust around the symbols in the library, by the size of the tile.
+    tiles: Vec<(u32, u32, Arc<RenderImage>)>,
+    /// The light below the curve of the equalizer.
+    field: Option<(Arc<RenderImage>, Vec<f32>, (usize, usize))>,
 }
 
 fn smooth(x: f32) -> f32 {
@@ -115,6 +129,25 @@ fn add_big(plane: &mut [u16], area: (usize, usize), x: f32, y: f32, v: f32) {
     add(plane, area, x, y, v);
     for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         add(plane, area, x + dx, y + dy, v * 0.42);
+    }
+}
+
+/// A point without a hard edge.
+#[inline]
+fn add_soft(plane: &mut [u16], (w, h): (usize, usize), x: f32, y: f32, v: f32) {
+    if !(x >= 1.0 && y >= 1.0 && x < (w - 2) as f32 && y < (h - 2) as f32) {
+        return;
+    }
+    let (xi, yi) = (x as usize, y as usize);
+    let (fx, fy) = (x - xi as f32, y - yi as f32);
+    // Weights of four neighbours for a dot about two pixels wide.
+    let near = |f: f32| [0.20 * (1.0 - f), 0.80 - 0.60 * f, 0.20 + 0.60 * f, 0.20 * f];
+    let (across, down) = (near(fx), near(fy));
+    for (r, b) in down.iter().enumerate() {
+        let row = &mut plane[(yi - 1 + r) * w + xi - 1..][..4];
+        for (p, a) in row.iter_mut().zip(across) {
+            *p = p.saturating_add((v * a * b + 0.5) as u16);
+        }
     }
 }
 
@@ -192,6 +225,14 @@ impl Waves {
             dock: None,
             ring: None,
             fibres,
+            bands: vec![],
+            lens: (0.0, 0.0, 0.0),
+            verse: (None, 0.0),
+            burst: 0.0,
+            disc: None,
+            spin: (6.0, 0.0),
+            tiles: vec![],
+            field: None,
         }
     }
 
@@ -219,6 +260,34 @@ impl Waves {
     pub fn look(&mut self, x: f32, y: f32) {
         self.lean.0 = [x, y];
         self.settle = self.settle.max(1.8);
+        self.spin.0 = self.spin.0.max(3.0);
+    }
+
+    pub fn hear(&mut self, bands: &[f32]) {
+        self.bands.clear();
+        self.bands.extend_from_slice(bands);
+    }
+
+    /// Where the strands in the player have to go: around the lens, then to the line being sung.
+    pub fn aim(&mut self, lens: (f32, f32, f32), verse: Option<f32>) {
+        self.lens = lens;
+        self.verse.0 = verse;
+    }
+
+    /// A new song: everything flies apart a little and finds its place again.
+    pub fn kick(&mut self) {
+        self.burst = 1.0;
+        self.settle = self.settle.max(2.0);
+    }
+
+    /// Loudness at `f`, 0 for the bass and 1 for the treble. Without a known sound, the clock decides.
+    fn loud(&self, f: f32, still: f32) -> f32 {
+        if self.bands.is_empty() {
+            return still;
+        }
+        let f = f.clamp(0.0, 1.0) * (self.bands.len() - 1) as f32;
+        let (i, k) = (f as usize, f.fract());
+        self.bands[i] + (self.bands[(i + 1).min(self.bands.len() - 1)] - self.bands[i]) * k
     }
 
     /// Moves on by `dt` seconds. Pictures that are no longer needed go to `old`.
@@ -230,6 +299,8 @@ impl Waves {
         if (to - self.swell).abs() < 0.004 {
             self.swell = to;
         }
+        self.spin.0 = (self.spin.0 - dt).max(0.0);
+        self.spin.1 = (self.spin.1 + dt * self.swell.max(smooth(self.spin.0 / 2.5))) % 7200.0;
         if place != self.place {
             self.place = place;
             self.rise = 0.0;
@@ -242,6 +313,7 @@ impl Waves {
             // Colours still arrive for the line in the player.
             self.settle = 0.0;
             self.time = (self.time + dt * self.swell) % 7200.0;
+            self.burst = 0.0;
             self.tint(1.0);
             let gone = self.frame.take();
             let had = gone.is_some();
@@ -255,6 +327,9 @@ impl Waves {
         // Never quite asleep while it is being looked at, never hasty.
         self.time = (self.time + dt * (0.45 * smooth(self.settle / 1.8)).max(self.swell)) % 7200.0;
         let last = self.swell == 0.0 && self.settle == 0.0;
+        self.burst = if last { 0.0 } else { self.burst * (-dt * 2.2).exp() };
+        let aim = self.verse.0.unwrap_or(self.lens.1);
+        self.verse.1 += (aim - self.verse.1) * if self.verse.1 == 0.0 { 1.0 } else { (dt * 3.0).min(1.0) };
         self.rise = if last { 1.0 } else { (self.rise + dt * 0.75).min(1.0) };
         let beat = beat.unwrap_or(0.35 + 0.15 * (self.time * 1.3).sin()) * self.swell;
         self.shake += (beat - self.shake) * (dt * if beat > self.shake { 12.0 } else { 3.5 }).min(1.0);
@@ -264,7 +339,7 @@ impl Waves {
         self.tint(if last { 1.0 } else { (dt * 3.5).min(1.0) });
 
         let (top, high) = match place {
-            Place::Stage => (room.h * 0.46, room.h * 0.54),
+            Place::Stage => (0.0, room.h),
             _ => (0.0, (room.head.1 + 70.0).min(room.h)),
         };
         let k = room.scale * (MOST / (room.w * high * room.scale * room.scale).max(1.0)).sqrt().min(1.0);
@@ -273,6 +348,9 @@ impl Waves {
         self.hills(area, k, high);
         if place == Place::Hero && room.head.1 > 60.0 {
             self.head(area, k);
+        }
+        if place == Place::Stage && self.lens.2 > 0.0 {
+            self.strands(area, k);
         }
         let img = develop(&mut self.plane, area, &self.ink);
         let bounds = Bounds::new(point(px(0.0), px(top)), size(px(room.w), px(high)));
@@ -295,8 +373,11 @@ impl Waves {
 
     /// Rolling hills seen from low above them.
     fn hills(&mut self, area: (usize, usize), k: f32, high: f32) {
-        let (w, h) = (area.0 as f32, area.1 as f32);
         let stage = self.place == Place::Stage;
+        // In the player they fill the lower half.
+        let part = if stage { 0.54 } else { 1.0 };
+        let (w, h, high) = (area.0 as f32, area.1 as f32 * part, high * part);
+        let base = area.1 as f32 - h;
         let t = self.time;
         let rise = smooth(self.rise);
         let strong = 0.75 + 0.8 * self.shake;
@@ -338,10 +419,200 @@ impl Waves {
                 let near = 1.0 - smooth((v - 0.62) / 0.38);
                 let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10)) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) * aside(sx) };
                 if lum > 1.0 {
-                    add(&mut self.plane, area, sx, sy, lum * 1.5);
+                    add(&mut self.plane, area, sx, base + sy, lum * 1.5);
                 }
             }
         }
+    }
+
+    /// Strands of light that wind around each other from one side of the player to the other.
+    /// They open to let the lens through and gather again behind the line being sung.
+    fn strands(&mut self, area: (usize, usize), k: f32) {
+        const STRANDS: usize = 9;
+        const THREADS: usize = 4;
+        let (w, t) = (self.room.w, self.time);
+        let (lx, ly, lr) = self.lens;
+        let rise = smooth(self.rise);
+        let steps = (w / 2.6) as usize;
+        for c in 0..steps {
+            let x = (c as f32 + 0.5) / steps as f32 * w;
+            let u = x / w;
+            // How near the lens is, and how far along the way to the words.
+            let near = (-((x - lx) / (lr * 1.05)).powi(2)).exp();
+            let over = smooth((x - lx - lr) / (w * 0.22));
+            let mid = ly + (self.verse.1 - ly) * over + (u * 5.0 - t * 0.35).sin() * 16.0 * (1.0 - near);
+            let loud = self.loud((u * 2.0 - 1.0).abs(), 0.45 + 0.20 * (u * 9.0 - t * 1.1).sin());
+            let calm = 13.0 + (0.25 + loud) * (46.0 - 16.0 * over) * (0.35 + 0.65 * self.swell);
+            let wide = calm + (lr * (1.16 + 0.10 * self.shake) - calm).max(0.0) * near + 90.0 * self.burst * self.burst;
+            // Quieter behind the words, gone at both edges.
+            let ends = smooth(u / 0.10) * smooth((1.0 - u) / 0.12) * (1.0 - 0.66 * over);
+            for s in 0..STRANDS {
+                let own = s as f32 / STRANDS as f32;
+                let way = if s % 2 == 0 { 1.0 } else { -1.0 };
+                let turn = x * 0.0105 * way - t * 0.55 + own * TAU + (x * 0.0031 + own * 9.0).sin() * 0.8;
+                let (up, front) = turn.sin_cos();
+                // Light that runs along the strand.
+                let run = (u * 1.6 - t * 0.21 + own * 3.7).rem_euclid(1.0);
+                let lit = (0.24 + 0.76 * smooth(front * 0.5 + 0.5)) * (0.55 + 1.7 * (-(run / 0.07).powi(2)).exp() * self.swell) * ends * rise;
+                for j in 0..THREADS {
+                    let j = j as f32 - (THREADS - 1) as f32 / 2.0;
+                    let y = mid + up * wide * (0.80 + 0.20 * (own * 17.0).sin()) + j * (1.3 + 2.4 * (0.5 - 0.5 * front));
+                    let v = 640.0 * lit * (1.0 - 0.20 * j.abs());
+                    add(&mut self.plane, area, (x + j * 0.7) * k, y * k, v * k.max(0.8));
+                }
+            }
+        }
+    }
+
+    /// A record made of dust for a panel in which nothing plays yet. It turns for a while
+    /// and comes to rest. Returns whether there is a new picture.
+    pub fn draw_disc(&mut self, w: f32, h: f32, scale: f32, old: &mut Vec<Arc<RenderImage>>) -> bool {
+        let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
+        let key = (area.0, area.1, self.ink[LEVELS / 2]);
+        let known = self.disc.as_ref().is_some_and(|d| d.1 == key);
+        if self.disc.is_none() {
+            self.spin.0 = 10.0;
+        }
+        if known && self.resting() {
+            return false;
+        }
+        let t = self.spin.1;
+        let mut plane = vec![0u16; area.0 * area.1];
+        let (mx, my, r) = (area.0 as f32 / 2.0, area.1 as f32 * 0.54, (area.0 as f32 * 0.43).min(area.1 as f32 * 1.02));
+        const TILT: f32 = 0.40;
+        const GROOVES: usize = 30;
+        for g in 0..GROOVES {
+            let d = g as f32 / (GROOVES - 1) as f32;
+            // The label, a gap, then the grooves.
+            let at = if g < 5 { 0.07 + 0.045 * g as f32 } else { 0.32 + 0.68 * (g - 5) as f32 / (GROOVES - 6) as f32 };
+            let n = (at * r * TAU / (2.5 * scale)) as usize;
+            for i in 0..n {
+                let (seat, long) = self.fibres[(i * 7 + g * 131) % self.fibres.len()];
+                let turn = (i as f32 + 0.5 * seat) / n as f32 * TAU;
+                let (sin, cos) = (turn + t * 0.9).sin_cos();
+                // Two fans of light stay where they are while the record turns below them.
+                let shine = (2.0 * (turn + t * 0.9) - 0.9).cos().max(0.0).powi(4);
+                let wave = (turn * 3.0 + d * 5.0 - t * 1.4).sin() * 0.020 * r * d;
+                let v = if g < 5 { 210.0 } else { 70.0 + 420.0 * shine } * (0.45 + 0.75 * long);
+                let (x, y) = (mx + cos * at * r, my + sin * at * r * TILT - wave);
+                if long > 0.985 {
+                    // A few grains rise from it.
+                    let up = (t * 0.12 + seat).fract();
+                    add_big(&mut plane, area, x, y - up * r * 0.55, 330.0 * (1.0 - up) * smooth(up * 6.0));
+                } else {
+                    add_soft(&mut plane, area, x, y, v);
+                }
+            }
+        }
+        old.extend(self.disc.replace((develop(&mut plane, area, &self.ink), key)).map(|d| d.0));
+        true
+    }
+
+    /// Neither music nor the pointer moves the small pictures.
+    fn resting(&self) -> bool {
+        self.spin.0 <= 0.0 && self.swell == 0.0
+    }
+
+    /// A ring of dust around the symbol on a tile, in front of it and behind it. Makes one
+    /// picture for each size in `want`. Returns whether there is a new one.
+    pub fn draw_tiles(&mut self, want: &[u32], scale: f32, old: &mut Vec<Arc<RenderImage>>) -> bool {
+        let ink = self.ink[LEVELS / 2];
+        let (keep, gone) = std::mem::take(&mut self.tiles).into_iter().partition::<Vec<_>, _>(|p| want.contains(&p.0));
+        old.extend(gone.into_iter().map(|g| g.2));
+        self.tiles = keep;
+        let mut new = false;
+        for &size in want {
+            let at = self.tiles.iter().position(|p| p.0 == size);
+            if self.resting() && at.is_some_and(|i| self.tiles[i].1 == ink) {
+                continue;
+            }
+            let n = ((size as f32 * scale).round() as usize).max(8);
+            let (half, t) = (n as f32 / 2.0, self.spin.1);
+            let mut plane = vec![0u16; n * n];
+            let (ls, lc) = (-0.42f32 + 0.10 * (t * 0.5).sin()).sin_cos();
+            let count = (n as f32 * 7.0).min(1400.0) as usize;
+            let beat = 1.0 + 0.10 * self.shake;
+            for i in 0..count {
+                let (seat, long) = self.fibres[(i * 13 + 5) % self.fibres.len()];
+                let own = i as f32 / count as f32 + seat * 0.01;
+                // Three bands; the inner ones are faster.
+                let band = (i % 3) as f32;
+                let r = half * (0.60 + 0.13 * band + 0.05 * (long - 0.5)) * beat;
+                let (sin, cos) = (own * TAU * 3.0 + t * (1.25 - 0.25 * band)).sin_cos();
+                let (x, y) = (cos * r, sin * r * 0.36 + (own * TAU * 6.0 + t * 1.7).sin() * half * 0.03);
+                let (x, y) = (x * lc - y * ls, x * ls + y * lc);
+                // Behind the symbol nothing is seen.
+                let hidden = if sin < 0.0 { smooth(((x * x + y * y).sqrt() / half - 0.30) / 0.10) } else { 1.0 };
+                let comet = (-((own * 3.0).fract() * 3.0).powi(2)).exp();
+                let v = (90.0 + 520.0 * comet) * (0.55 + 0.45 * sin) * hidden * (0.5 + 0.7 * long);
+                add_soft(&mut plane, (n, n), half + x, half + y, v);
+            }
+            // Stars far behind.
+            for i in 0..n / 3 {
+                let (a, b) = self.fibres[(i * 29 + 11) % self.fibres.len()];
+                let (dx, dy) = (a * 2.0 - 1.0, b * 2.0 - 1.0);
+                if dx * dx + dy * dy > 0.20 {
+                    add_soft(&mut plane, (n, n), a * n as f32, b * n as f32, 90.0 + 90.0 * (t * 1.3 + i as f32).sin());
+                }
+            }
+            let img = develop(&mut plane, (n, n), &self.ink);
+            match at {
+                Some(i) => old.push(std::mem::replace(&mut self.tiles[i], (size, ink, img)).2),
+                None => self.tiles.push((size, ink, img)),
+            }
+            new = true;
+        }
+        new
+    }
+
+    pub fn tile(&self, size: u32) -> Option<Arc<RenderImage>> {
+        self.tiles.iter().find(|p| p.0 == size).map(|p| p.2.clone())
+    }
+
+    pub fn disc(&self) -> Option<Arc<RenderImage>> {
+        self.disc.as_ref().map(|d| d.0.clone())
+    }
+
+    pub fn drop_disc(&mut self, old: &mut Vec<Arc<RenderImage>>) {
+        old.extend(self.disc.take().map(|d| d.0));
+    }
+
+    /// Dust that hangs below the curve of the equalizer and jumps with the music. `curve`
+    /// holds heights from 0 at the bottom to 1 at the top. Returns whether there is a new picture.
+    pub fn draw_field(&mut self, w: f32, h: f32, scale: f32, curve: &[f32], old: &mut Vec<Arc<RenderImage>>) -> bool {
+        const DEEP: usize = 22;
+        let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
+        if curve.len() < 2 || self.swell == 0.0 && self.field.as_ref().is_some_and(|f| f.1 == curve && f.2 == area) {
+            return false;
+        }
+        let mut plane = vec![0u16; area.0 * area.1];
+        let (n, t) = ((w / 4.0) as usize, self.time);
+        for i in 0..n {
+            let u = (i as f32 + 0.5) / n as f32;
+            let f = u * (curve.len() - 1) as f32;
+            let (a, b) = (curve[f as usize], curve[(f as usize + 1).min(curve.len() - 1)]);
+            let top = a + (b - a) * f.fract();
+            let loud = self.loud(u, 0.35 + 0.15 * (u * 11.0 - t).sin()) * self.swell;
+            let ends = smooth(u / 0.04) * smooth((1.0 - u) / 0.04);
+            for r in 0..DEEP {
+                let d = r as f32 / (DEEP - 1) as f32;
+                let sway = (u * 17.0 + t * 1.2 - d * 4.0).sin() * 0.012 * (1.0 + 2.0 * loud) * d;
+                let y = top * (1.0 - d) + 0.02 * d + sway;
+                // What sounds now lights the dust from below.
+                let lit = (1.0 - d).powi(3) * 0.75 + 0.10 + 1.1 * smooth((loud - (1.0 - d) * 0.9) * 3.0) * self.swell;
+                add_soft(&mut plane, area, (u + if r % 2 == 0 { 0.0 } else { 0.5 / n as f32 }) * area.0 as f32, (1.0 - y) * area.1 as f32, 720.0 * lit * ends);
+            }
+        }
+        old.extend(self.field.replace((develop(&mut plane, area, &self.ink), curve.to_vec(), area)).map(|f| f.0));
+        true
+    }
+
+    pub fn field(&self) -> Option<Arc<RenderImage>> {
+        self.field.as_ref().map(|f| f.0.clone())
+    }
+
+    pub fn drop_field(&mut self, old: &mut Vec<Arc<RenderImage>>) {
+        old.extend(self.field.take().map(|f| f.0));
     }
 
     /// A head of fine dust that light shines through: both sides are seen at once, and it is
@@ -350,16 +621,16 @@ impl Waves {
     fn head(&mut self, area: (usize, usize), k: f32) {
         let (cx, tall) = (self.room.head.0 * k, self.room.head.1 * k);
         // The cut of the neck ends just above the tiles.
-        let (cy, r, t) = (tall * 0.437 + 16.0 * k, tall * 0.365, self.time);
-        // Never far from facing the viewer.
-        let (ys, yc) = (0.08 + 0.20 * (t * 0.24).sin() + self.lean.1[0] * 0.26).sin_cos();
-        let (ts, tc) = (0.09 + 0.04 * (t * 0.31).sin() + self.lean.1[1] * 0.12).sin_cos();
-        let (rise, away) = (smooth(self.rise), (1.0 - smooth(self.rise)).powi(2));
+        let (cy, r, t) = (tall * 0.445 + 16.0 * k, tall * 0.362, self.time);
+        // He looks past the viewer, to his right, where the greeting is.
+        let (ys, yc) = (-0.29 + 0.07 * (t * 0.24).sin() + self.lean.1[0] * 0.24).sin_cos();
+        let (ts, tc) = (0.05 + 0.03 * (t * 0.31).sin() + self.lean.1[1] * 0.12).sin_cos();
+        let (rise, away) = (smooth(self.rise), (1.0 - smooth(self.rise)).powi(2) + 0.16 * self.burst * self.burst);
         let shake = self.shake;
         // A small head needs fewer points. They are in random order, so any first part will do.
-        let share = (tall / 480.0).powf(1.3).clamp(0.40, 1.0);
+        let share = 0.68 * (tall / 480.0).powf(1.3).clamp(0.40, 1.0);
         let count = (self.head.len() as f32 * share) as usize;
-        let level = 255.0 * (1.0 + 0.35 * shake) * rise;
+        let level = 290.0 * (1.0 + 0.35 * shake) * rise;
         let mut grains = std::mem::take(&mut self.grains);
         self.head[..count]
             .par_iter()
@@ -383,14 +654,20 @@ impl Waves {
                 let (x, z, nz) = (x * yc + z * ys, z * yc - x * ys, nz * yc - nx * ys);
                 let (y, z, nz) = (y * tc - z * ts, z * tc + y * ts, nz * tc + ny * ts);
                 let p = 4.6 / (4.6 - z);
-                let edge = (1.0 - nz.abs()).max(0.0);
-                let shine = (if nz > 0.0 { 0.90 } else { 0.30 }) * (0.80 + 0.55 * edge * edge);
+                // Where the surface turns away the points crowd together by themselves; taking some
+                // light off there keeps the outline as soft as the rest.
+                let shine = (if nz > 0.0 { 1.0 } else { 0.26 }) * (0.50 + 0.50 * nz.abs().min(1.0));
                 (cx + x * p * r, cy - y * p * r, light * shine * level)
             })
             .collect_into_vec(&mut grains);
 
         for (i, &(x, y, v)) in grains.iter().enumerate() {
-            if i % 120 == 0 { add_big(&mut self.plane, area, x, y, v * 2.0) } else { add(&mut self.plane, area, x, y, v) }
+// Lids, pupils and lips are drawn finely, everything else softly.
+            match self.head[i].light {
+                _ if i % 160 == 0 => add_big(&mut self.plane, area, x, y, v * 1.5),
+                l if l > 0.62 => add(&mut self.plane, area, x, y, v),
+                _ => add_soft(&mut self.plane, area, x, y, v),
+            }
         }
         self.grains = grains;
     }
@@ -573,6 +850,15 @@ mod tests {
         assert!(w.frame().is_none());
         assert!(!go(&mut w, Place::Quiet, true));
         assert!(old.len() > 2, "every picture is handed back");
+        let mut w = Waves::new(tones(0.6, 0.62, 0.8));
+        let mut turns = 0;
+        let go = |w: &mut Waves, place, playing| w.advance(0.033, place, ROOM, playing, None, &mut vec![]);
+        while w.draw_disc(200.0, 120.0, 1.0, &mut old) | w.draw_tiles(&[42, 132], 1.0, &mut old) {
+            go(&mut w, Place::Quiet, false);
+            turns += 1;
+            assert!(turns < 1000, "the record comes to rest");
+        }
+        assert!(turns > 100 && w.disc().is_some());
     }
 
     #[test]
@@ -588,6 +874,23 @@ mod tests {
             }
             println!("{place:?} {width}: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
         }
+        w.aim((600.0, 380.0, 210.0), Some(300.0));
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            w.advance(0.033, Place::Stage, Room { w: 1920.0, h: 1040.0, ..ROOM }, true, Some(0.4), &mut vec![]);
+        }
+        println!("strands: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            w.look(0.0, 0.0);
+            w.draw_disc(300.0, 170.0, 1.0, &mut vec![]);
+        }
+        println!("disc: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            w.draw_field(700.0, 200.0, 1.0, &[0.5, 0.7, 0.4], &mut vec![]);
+        }
+        println!("field: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
         let t = std::time::Instant::now();
         for _ in 0..200 {
             w.draw_line(700.0, 56.0, 1.0, 0.4, &bands, None, &mut vec![]);

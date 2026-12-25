@@ -2,6 +2,7 @@
 
 pub mod decode;
 pub mod dsp;
+pub mod space;
 pub mod loudness;
 pub mod output;
 

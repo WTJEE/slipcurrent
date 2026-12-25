@@ -1,6 +1,7 @@
 //! 64-bit DSP. Every stage is skipped entirely when it is neutral, so that an
 //! untouched signal leaves the program with exactly the samples it came in with.
 
+use super::space::{Space, Speakers};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -28,6 +29,10 @@ pub struct DspSettings {
     pub full: bool,
     /// Seconds two songs overlap; 0 joins them without a gap.
     pub crossfade: f64,
+    /// Loudspeakers in a room, for headphones.
+    pub space: Space,
+    /// Overtones that let small speakers play bass they can't reach, 0 to 1.
+    pub depth: f64,
     /// Correction for the listener's own headphones.
     pub phones: Option<Phones>,
     pub phones_on: bool,
@@ -93,12 +98,25 @@ const TONE: [[f64; 10]; 3] = [
     [0.0, 0.0, 0.0, 0.15, 0.5, 0.9, 1.0, 0.6, 0.1, 0.0],
     [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.6, 1.0, 1.0],
 ];
+const EQ_Q: f64 = std::f64::consts::SQRT_2;
+/// Ready-made settings of the equalizer, in dB from bass to treble.
+pub const EQ_PRESETS: [(&str, [f64; 10]); 9] = [
+    ("Flat", [0.0; 10]),
+    ("Bass", [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ("Rock", [4.0, 3.0, 1.5, 0.0, -1.0, -0.5, 1.0, 2.5, 3.0, 3.0]),
+    ("Pop", [-0.5, 1.0, 2.0, 1.5, 0.0, 0.5, 1.5, 2.0, 1.5, 1.0]),
+    ("Hip-hop", [6.0, 5.0, 2.0, 1.0, -1.0, -0.5, 1.0, 1.0, 2.0, 2.0]),
+    ("Electronic", [5.0, 4.0, 1.0, -0.5, -1.5, 0.0, 1.0, 2.0, 3.5, 4.0]),
+    ("Acoustic", [2.0, 2.0, 1.5, 0.5, 0.5, 0.5, 1.5, 2.0, 2.0, 1.5]),
+    ("Vocal", [-3.0, -2.0, -1.0, 0.5, 2.0, 3.0, 3.0, 2.0, 0.5, 0.0]),
+    ("Late night", [3.0, 2.5, 1.5, 0.5, 0.0, 0.5, 1.0, 0.5, -1.5, -3.0]),
+];
 /// What the loudness control adds at most.
 const BOOST_DB: f64 = 9.0;
 
 impl Default for DspSettings {
     fn default() -> Self {
-        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false, tone: [0.0; 3], width: 0.0, boost: 0.0, balance: 0.0, full: false, crossfade: 0.0, phones: None, phones_on: false }
+        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false, tone: [0.0; 3], width: 0.0, boost: 0.0, balance: 0.0, full: false, crossfade: 0.0, space: Space::Off, depth: 0.0, phones: None, phones_on: false }
     }
 }
 
@@ -108,13 +126,26 @@ impl DspSettings {
         std::array::from_fn(|i| (if self.eq_on { self.eq[i] } else { 0.0 }) + (0..3).map(|t| TONE[t][i] * self.tone[t]).sum::<f64>())
     }
 
+    /// What equalizer and tone controls do at `n` pitches, in dB. The bands lie in the middle
+    /// of ten equal parts, from 22 Hz to 22 kHz.
+    pub fn response(&self, n: usize) -> Vec<f32> {
+        const RATE: f64 = 96_000.0;
+        let bands: Vec<Biquad> = EQ_FREQS.iter().zip(self.curve()).filter(|b| b.1 != 0.0).map(|(f, g)| Biquad::peaking(RATE, *f, g, EQ_Q)).collect();
+        (0..n)
+            .map(|i| {
+                let f = EQ_FREQS[0] * 2f64.powf(i as f64 / (n - 1) as f64 * 10.0 - 0.5);
+                bands.iter().map(|b| b.magnitude_db(RATE, f)).sum::<f64>() as f32
+            })
+            .collect()
+    }
+
     pub fn eq_active(&self) -> bool {
         self.curve().iter().any(|g| g.abs() > 0.01)
     }
 
     /// Anything but the volume that changes the sound.
     pub fn colours(&self) -> bool {
-        self.eq_active() || self.crossfeed || self.replay_gain || self.width > 0.0 || self.boost > 0.0 || self.balance != 0.0 || self.full || self.crossfade > 0.0 || self.correction().is_some()
+        self.eq_active() || self.crossfeed || self.replay_gain || self.width > 0.0 || self.boost > 0.0 || self.balance != 0.0 || self.full || self.crossfade > 0.0 || self.space != Space::Off || self.depth > 0.0 || self.correction().is_some()
     }
 
     pub fn correction(&self) -> Option<&Phones> {
@@ -178,6 +209,15 @@ impl Biquad {
         )
     }
 
+    /// Lets only what lies below `freq` through, or above it.
+    fn pass(rate: f64, freq: f64, low: bool) -> Self {
+        let (sin, cos) = (2.0 * PI * freq / rate).sin_cos();
+        let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b1 = if low { 1.0 - cos } else { -1.0 - cos };
+        Self::raw(b1.abs() / 2.0 / a0, b1 / a0, b1.abs() / 2.0 / a0, -2.0 * cos / a0, (1.0 - alpha) / a0)
+    }
+
     fn peaking(rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
         let a = 10f64.powf(gain_db / 40.0);
         let w = 2.0 * PI * freq / rate;
@@ -216,6 +256,34 @@ impl Biquad {
 #[derive(Default)]
 struct Crossfeed {
     lp: [f64; 2],
+}
+
+/// The ear completes a missing low note from its overtones. This adds them, so that bass can
+/// be heard on speakers that are too small for it.
+struct Depth {
+    low: Biquad,
+    band: [Biquad; 3],
+    env: f64,
+    fall: f64,
+}
+
+impl Depth {
+    fn new(rate: f64) -> Self {
+        let cut = |f, low| Biquad::pass(rate, f, low);
+        Self { low: cut(105.0, true), band: [cut(85.0, false), cut(85.0, false), cut(420.0, true)], env: 0.0, fall: (-1.0 / (rate * 0.06)).exp() }
+    }
+
+    #[inline]
+    fn run(&mut self, x: f64) -> f64 {
+        let low = self.low.run(0, x);
+        self.env = (self.env * self.fall).max(low.abs()).max(1e-9);
+        // The same shape at every level: even overtones from the first part, odd ones from the second.
+        let mut y = low.abs() + low * low.abs() / self.env * 0.8;
+        for b in &mut self.band {
+            y = b.run(0, y);
+        }
+        y
+    }
 }
 
 /// Looks a moment ahead and turns the sound down smoothly before a peak arrives, so
@@ -290,6 +358,8 @@ pub struct Chain {
     lift: Vec<Biquad>,
     preamp: f64,
     crossfeed: Crossfeed,
+    speakers: Option<Box<Speakers>>,
+    depth: Option<Depth>,
     gain: f64,
     limiter: Limiter,
     /// Transport fade, 0..1. Prevents clicks on pause, seek and stop.
@@ -307,6 +377,8 @@ impl Chain {
             lift: vec![],
             preamp: 1.0,
             crossfeed: Crossfeed::default(),
+            speakers: None,
+            depth: None,
             gain: 1.0,
             limiter: Limiter::new(rate as f64),
             fade: 0.0,
@@ -336,7 +408,13 @@ impl Chain {
             let shelves = [Filter { shape: Shape::Low, freq: 110.0, gain: low, q: 0.6 }, Filter { shape: Shape::High, freq: 8500.0, gain: high, q: 0.6 }];
             renew(if low > 0.0 { shelves.iter().map(|f| Biquad::of(self.rate, f)).collect() } else { vec![] }, &mut self.lift);
         }
-        if s.boost > 0.0 && self.settings.boost <= 0.0 {
+        if s.space != self.settings.space {
+            self.speakers = Speakers::new(self.rate, s.space).map(Box::new);
+        }
+        if (s.depth > 0.0) != self.depth.is_some() {
+            self.depth = (s.depth > 0.0).then(|| Depth::new(self.rate));
+        }
+        if Self::guarded(&s) && !Self::guarded(&self.settings) {
             self.limiter.reset();
         }
         if phones || curve != self.settings.curve() {
@@ -345,7 +423,7 @@ impl Chain {
                     .iter()
                     .zip(curve)
                     .filter(|(f, _)| **f < self.rate * 0.45)
-                    .map(|(f, g)| Biquad::peaking(self.rate, *f, g, std::f64::consts::SQRT_2))
+                    .map(|(f, g)| Biquad::peaking(self.rate, *f, g, EQ_Q))
                     .collect()
             } else {
                 vec![]
@@ -367,7 +445,7 @@ impl Chain {
     }
 
     fn target_gain(&self) -> f64 {
-        self.settings.volume_gain() * self.preamp * self.boost() / self.side()
+        self.settings.volume_gain() * self.preamp * self.boost() / self.side() * if self.speakers.is_some() { 0.80 } else { 1.0 }
     }
 
     /// What one song is multiplied by so that all sound about equally loud.
@@ -384,6 +462,11 @@ impl Chain {
         }
     }
 
+    /// Whether peaks may grow in a way that can't be known beforehand.
+    fn guarded(s: &DspSettings) -> bool {
+        s.boost > 0.0 || s.space != Space::Off || s.depth > 0.0
+    }
+
     fn boost(&self) -> f64 {
         if self.settings.boost > 0.0 { 10f64.powf(self.settings.boost * BOOST_DB / 20.0) } else { 1.0 }
     }
@@ -396,7 +479,7 @@ impl Chain {
 
     /// True when `process` leaves samples untouched.
     pub fn is_neutral(&self) -> bool {
-        self.bands.is_empty() && self.phones.is_empty() && self.lift.is_empty() && self.settings.balance == 0.0 && !self.settings.crossfeed && self.settings.width <= 0.0 && self.settings.boost <= 0.0 && self.target_gain() == 1.0
+        self.bands.is_empty() && self.phones.is_empty() && self.lift.is_empty() && self.settings.balance == 0.0 && !self.settings.crossfeed && self.settings.width <= 0.0 && !Self::guarded(&self.settings) && self.target_gain() == 1.0
     }
 
     pub fn faded_out(&self) -> bool {
@@ -421,7 +504,7 @@ impl Chain {
         let side = self.side();
         // What the signal is multiplied by before the volume, and so what the limiter has to catch.
         let volume = self.settings.volume_gain();
-        let drive = if self.settings.boost > 0.0 && volume > 0.0 { target / volume } else { 0.0 };
+        let drive = if Self::guarded(&self.settings) && volume > 0.0 { target / volume } else { 0.0 };
         let balance = self.settings.balance.clamp(-1.0, 1.0);
         let sides = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
         for f in buf.chunks_exact_mut(2) {
@@ -429,16 +512,24 @@ impl Chain {
                 f[0] = b.run(0, f[0]);
                 f[1] = b.run(1, f[1]);
             }
-            if self.settings.crossfeed {
+            if let Some(d) = &mut self.depth {
+                let more = d.run((f[0] + f[1]) * 0.5) * self.settings.depth * 1.6;
+                f[0] += more;
+                f[1] += more;
+            }
+            if side != 1.0 {
+                let (m, s) = ((f[0] + f[1]) * 0.5, (f[0] - f[1]) * 0.5 * side);
+                (f[0], f[1]) = (m + s, m - s);
+            }
+            if let Some(s) = &mut self.speakers {
+                [f[0], f[1]] = s.run([f[0], f[1]]);
+            }
+            if self.settings.crossfeed && self.speakers.is_none() {
                 self.crossfeed.lp[0] += lp * (f[0] - self.crossfeed.lp[0]);
                 self.crossfeed.lp[1] += lp * (f[1] - self.crossfeed.lp[1]);
                 let (l, r) = (f[0], f[1]);
                 f[0] = (l + 0.35 * self.crossfeed.lp[1]) / 1.35;
                 f[1] = (r + 0.35 * self.crossfeed.lp[0]) / 1.35;
-            }
-            if side != 1.0 {
-                let (m, s) = ((f[0] + f[1]) * 0.5, (f[0] - f[1]) * 0.5 * side);
-                (f[0], f[1]) = (m + s, m - s);
             }
             if drive > 0.0 {
                 [f[0], f[1]] = self.limiter.run([f[0], f[1]], drive);
@@ -667,6 +758,46 @@ mod tests {
             (0..60).map(|k| { let w = 2.0 * PI * (3000.0 + k as f64 * 17.0) / 44_100.0; let (s, c) = x.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, v)| (s + v * (w * i as f64).sin(), c + v * (w * i as f64).cos())); s * s + c * c }).sum::<f64>()
         };
         assert!(noise(true) < noise(false) * 0.1);
+    }
+
+    #[test]
+    fn spatial_audio_and_deep_bass_stay_within_full_scale() {
+        for space in [Space::Studio, Space::Room, Space::Hall] {
+            let mut c = settled(DspSettings { space, depth: 1.0, tone: [6.0, 0.0, 6.0], width: 1.0, ..Default::default() });
+            assert!(!c.is_neutral());
+            let mut seed = 1u32;
+            let mut b: Vec<f64> = (0..192_000).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if seed >> 31 == 0 { 1.0 } else { -1.0 } }).collect();
+            c.process(&mut b);
+            assert!(b.iter().all(|x| x.abs() <= 1.0), "{space:?} clips");
+        }
+        // A 50 Hz note gains overtones that a small speaker can play, and nothing else changes.
+        let part = |depth: f64, hz: f64| {
+            let mut c = settled(DspSettings { depth, ..Default::default() });
+            let mut b: Vec<f64> = (0..96_000).flat_map(|i| [(2.0 * PI * 50.0 * i as f64 / 48_000.0).sin() * 0.3; 2]).collect();
+            c.process(&mut b);
+            let (s, c) = b[96_000..].chunks_exact(2).enumerate().fold((0.0, 0.0), |(s, c), (i, f)| { let (a, b) = (2.0 * PI * hz * i as f64 / 48_000.0).sin_cos(); (s + f[0] * a, c + f[0] * b) });
+            s.hypot(c) * 2.0 / 48_000.0
+        };
+        assert!(part(0.0, 100.0) < 1e-6 && part(1.0, 100.0) > 0.03 && part(1.0, 150.0) > 0.01, "{} {}", part(1.0, 100.0), part(1.0, 150.0));
+        assert!(DspSettings { depth: 0.5, ..Default::default() }.colours() && !DspSettings { space: Space::Room, ..Default::default() }.pure().colours());
+    }
+
+    #[test]
+    fn the_curve_shown_is_the_curve_heard() {
+        let s = DspSettings { eq_on: true, eq: EQ_PRESETS[2].1, ..Default::default() };
+        let shown = s.response(121);
+        assert!((shown[6] - 4.0).abs() < 1.5 && shown.iter().all(|g| g.abs() < 12.0));
+        assert!(DspSettings::default().response(30).iter().all(|g| *g == 0.0));
+    }
+
+    #[test]
+    #[ignore = "measures time"]
+    fn everything_at_once_is_cheap() {
+        let mut c = settled(DspSettings { space: Space::Hall, depth: 1.0, boost: 1.0, width: 1.0, eq_on: true, eq: [3.0; 10], ..Default::default() });
+        let mut b = vec![0.1; 960_000];
+        let t = std::time::Instant::now();
+        c.process(&mut b);
+        println!("{:.2} % of one core at 48 kHz", t.elapsed().as_secs_f64() * 10.0);
     }
 
     #[test]
