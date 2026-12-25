@@ -4,7 +4,7 @@ use std::borrow::Cow;
 /// Hand-drawn 24 px icon set, compiled into the binary.
 pub struct Icons;
 
-const STROKE: &str = r#"fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round""#;
+const STROKE: &str = r#"fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round""#;
 
 fn body(name: &str) -> Option<(bool, &'static str)> {
     Some(match name {
@@ -18,15 +18,15 @@ fn body(name: &str) -> Option<(bool, &'static str)> {
         "download" => (false, r#"<path d="M12 4v11M7.500 10.800 12 15.300l4.500-4.500M4.800 19.800h14.400"/>"#),
         "sound" => (false, r#"<path d="M6 4v5M6 14v6M12 4v9M12 18v2M18 4v2.500M18 11.500V20"/><circle cx="6" cy="11.500" r="2.200"/><circle cx="12" cy="15.500" r="2.200"/><circle cx="18" cy="9" r="2.200"/>"#),
         "settings" => (false, r#"<path d="M4 7h9M18.500 7H20M4 17h1.500M11 17h9"/><circle cx="15.700" cy="7" r="2.600"/><circle cx="8.300" cy="17" r="2.600"/>"#),
-        "play" => (true, r#"<path d="M7.300 4.900c0-1.100 1.200-1.800 2.200-1.200l10 7a1.500 1.500 0 0 1 0 2.600l-10 7c-1 .6-2.200-.1-2.200-1.200z"/>"#),
-        "pause" => (true, r#"<rect x="6" y="4" width="4.300" height="16" rx="1.500"/><rect x="13.700" y="4" width="4.300" height="16" rx="1.500"/>"#),
-        "next" => (true, r#"<path d="M5 6.300c0-1 1.100-1.600 2-1l7.800 5.500a1.500 1.500 0 0 1 0 2.400L7 18.700c-.9.6-2 0-2-1z"/><rect x="16.700" y="5" width="2.600" height="14" rx="1.300"/>"#),
-        "prev" => (true, r#"<path d="M19 6.300c0-1-1.100-1.600-2-1l-7.800 5.500a1.500 1.500 0 0 0 0 2.400l7.800 5.500c.9.6 2 0 2-1z"/><rect x="4.700" y="5" width="2.600" height="14" rx="1.300"/>"#),
+        "play" => (true, r#"<path stroke="black" stroke-width="2.2" stroke-linejoin="round" d="M7.4 5.200v13.600L18.600 12z"/>"#),
+        "pause" => (true, r#"<rect x="6" y="4.500" width="4.200" height="15" rx="1.300"/><rect x="13.800" y="4.500" width="4.200" height="15" rx="1.300"/>"#),
+        "next" => (true, r#"<path stroke="black" stroke-width="2.2" stroke-linejoin="round" d="M3.200 7.600v8.800L10.400 12zM13 7.600v8.800L20.200 12z"/>"#),
+        "prev" => (true, r#"<path stroke="black" stroke-width="2.2" stroke-linejoin="round" d="M20.800 7.600v8.800L13.600 12zM11 7.600v8.800L3.800 12z"/>"#),
         "shuffle" => (false, r#"<path d="M3.800 7h2.700c2 0 3.200.9 4.300 2.500l2.400 5c1.100 1.600 2.300 2.500 4.300 2.500h2.300M3.800 17h2.700c1.300 0 2.300-.4 3.100-1.100M14.400 8.100c.8-.7 1.800-1.100 3.100-1.100h2.300M17.500 4.500 20 7l-2.500 2.500M17.500 14.500 20 17l-2.500 2.500"/>"#),
         "repeat" => (false, r#"<path d="M4.500 11V9.500A3 3 0 0 1 7.500 6.500h11M16 4l2.500 2.500L16 9M19.500 13v1.500a3 3 0 0 1-3 3h-11M8 20l-2.500-2.500L8 15"/>"#),
         "repeat-one" => (false, r#"<path d="M4.500 11V9.500A3 3 0 0 1 7.500 6.500h11M16 4l2.500 2.500L16 9M19.500 13v1.500a3 3 0 0 1-3 3h-11M8 20l-2.500-2.500L8 15M11 10.800l1.300-.8v4.200"/>"#),
-        "volume" => (false, r#"<path d="M4 9.700v4.600h3.200L12 18.500v-13L7.200 9.700zM15.500 9.300a4 4 0 0 1 0 5.400M18 6.800a7.500 7.500 0 0 1 0 10.400"/>"#),
-        "mute" => (false, r#"<path d="M4 9.700v4.600h3.200L12 18.500v-13L7.200 9.700zM16 9.700l4.600 4.600M20.600 9.700 16 14.300"/>"#),
+        "volume" => (false, r##"<path fill="black" d="M4 9.800v4.400h3.200L12 18.200V5.800L7.200 9.800z"/><path d="M15.800 9.200a4 4 0 0 1 0 5.600M18.300 6.700a7.500 7.500 0 0 1 0 10.600"/>"##),
+        "mute" => (false, r##"<path fill="black" d="M4 9.800v4.400h3.200L12 18.200V5.800L7.200 9.800z"/><path d="m16 9.800 4.400 4.400M20.400 9.800 16 14.200"/>"##),
         "queue" => (false, r#"<path d="M4 6.500h16M4 11.500h9.500M4 16.500h9.500"/><path d="m17 13 3.800 2.500L17 18z" fill="black"/>"#),
         "lyrics" => (false, r#"<path d="M4.500 5h15v11h-8l-4 3.500V16h-3zM8 9h8M8 12h5"/>"#),
         "plus" => (false, r#"<path d="M12 5v14M5 12h14"/>"#),

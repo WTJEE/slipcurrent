@@ -30,9 +30,14 @@ pub(in crate::ui) struct Sp {
     left: Option<Instant>,
     queue: Vec<Song>,
     details: Option<Song>,
-    name: String,
-    lists: Fetch<Vec<List>>,
+    /// What the account has saved. Older contents stay while newer ones load.
+    pub lib: spotify::Library,
+    lists: Fetch<()>,
+    lists_at: Instant,
+    /// Asks for a Client ID although this build has one.
+    own_id: bool,
     open: Option<String>,
+    shown: Option<List>,
     songs: Fetch<Vec<Song>>,
     total: u32,
     next: Option<u32>,
@@ -66,9 +71,12 @@ impl Sp {
             left: None,
             queue: vec![],
             details: None,
-            name: String::new(),
+            lib: Default::default(),
             lists: Fetch::Idle,
+            lists_at: Instant::now(),
+            own_id: false,
             open: None,
+            shown: None,
             songs: Fetch::Idle,
             total: 0,
             next: None,
@@ -108,6 +116,28 @@ impl Sp {
         self.now.as_ref().is_some_and(|n| n.can_seek && n.song.is_some())
     }
 
+    /// Shuffle, repeat, and whether next and previous work.
+    pub fn modes(&self) -> (bool, Repeat, bool, bool) {
+        self.now.as_ref().map_or((false, Repeat::Off, false, false), |n| (n.shuffle, n.repeat, n.can_next, n.can_prev))
+    }
+
+    /// What Spotify says it delivers, and whether that is lossless.
+    pub fn quality(&self) -> Option<(String, bool)> {
+        self.now.as_ref().filter(|n| !n.quality.is_empty()).map(|n| (n.quality.clone(), n.lossless))
+    }
+
+    /// The current song and whether it is liked.
+    pub fn song(&self) -> Option<(Song, bool)> {
+        let s = self.now.as_ref()?.song.clone()?;
+        let liked = self.liked.as_ref().is_some_and(|l| l.0 == s.uri && l.1);
+        Some((s, liked))
+    }
+
+    /// Signed in, but songs can't play yet.
+    pub fn unfinished(&self, set_up: bool) -> bool {
+        self.connected() && !(self.stage == Stage::Ready || self.stage == Stage::Starting && set_up)
+    }
+
     fn uri(&self) -> Option<String> {
         Some(self.now.as_ref()?.song.as_ref()?.uri.clone())
     }
@@ -129,6 +159,7 @@ impl Shell {
             && let Some(c) = Client::restore(&self.state.spotify_id)
         {
             self.sp_attach(Arc::new(c));
+            self.sp_home();
         }
     }
 
@@ -157,7 +188,7 @@ impl Shell {
         self.sp.cold = true;
         let (round, out) = (self.sp.round, self.tx.clone());
         let o = &self.state.output;
-        let setup = soloist::Setup { device: o.device.clone(), exclusive: o.exclusive, volume: self.state.dsp.volume };
+        let setup = soloist::Setup { device: o.device.clone(), exclusive: o.exclusive, volume: self.state.dsp.volume, quality: self.state.spotify_quality, loudness: self.state.spotify_loudness };
         std::thread::spawn(move || {
             soloist::run(key, setup, &rx, |e| {
                 let _ = out.send(Msg::Spotify(spotify::Event::Player(round, e)));
@@ -238,7 +269,10 @@ impl Shell {
     }
 
     pub(in crate::ui) fn sp_connect(&mut self, cx: &mut Context<Self>) {
-        let id = self.sp.field.read(cx).text().trim().to_string();
+        let id = match spotify::BUILT_IN {
+            Some(id) if !self.sp.own_id => id.to_string(),
+            _ => self.sp.field.read(cx).text().trim().to_string(),
+        };
         if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             self.sp.login = Fetch::Failed("A Client ID has 32 letters and digits. Copy it from your app's page in the Spotify dashboard.".into());
             return cx.notify();
@@ -300,12 +334,14 @@ impl Shell {
             }
             SignIn(Err(e)) if e != Fault::Cancelled => self.sp.login = Fetch::Failed(e.to_string()),
             SignIn(_) => {}
-            Home(Ok((name, lists))) => {
-                self.sp.name = name;
-                self.sp.lists = Fetch::Ready(lists);
+            Home(Ok(l)) => {
+                self.sp.lib = l;
+                self.sp.lists = Fetch::Ready(());
+                self.sp.lists_at = Instant::now();
             }
             Home(Err(e)) => {
-                self.sp.lists = Fetch::Failed(e.to_string());
+                // Something older to show is better than an error.
+                self.sp.lists = if self.sp.lib.name.is_empty() { Fetch::Failed(e.to_string()) } else { Fetch::Idle };
                 if e == Fault::SignedOut {
                     self.sp_fault(e, cx);
                 }
@@ -335,7 +371,19 @@ impl Shell {
                 }
             }
             Liked(uri, Ok(on)) => self.sp.liked = Some((uri, on)),
-            Liked(_, Err(e)) => self.sp_fault(e, cx),
+            Liked(_, Err(e)) | Saved(_, Err(e)) => self.sp_fault(e, cx),
+            Saved(uri, Ok(on)) => {
+                self.sp.liked = Some((uri, on));
+                let n = &mut self.sp.lib.liked;
+                *n = if on { *n + 1 } else { n.saturating_sub(1) };
+                if self.sp.open.as_deref() == Some("") {
+                    // The list on screen, or the one opened next, has to show it.
+                    self.sp.open = None;
+                    if self.view == View::SpotifyList(List::liked()) {
+                        self.sp_open(&List::liked());
+                    }
+                }
+            }
             Details(s) => {
                 if let Some(n) = &mut self.sp.now
                     && n.song.as_ref().is_some_and(|x| x.uri == s.uri)
@@ -430,6 +478,7 @@ impl Shell {
         }
         let same = self.sp.uri() == uri;
         self.sp.now = Some(n);
+        self.sp_visuals();
         self.sp.now_at = Instant::now();
         if let (Some(id), false, Some(c)) = (lookup, same, self.sp.client.clone()) {
             let tx = self.tx.clone();
@@ -448,7 +497,12 @@ impl Shell {
     }
 
     pub(in crate::ui) fn sp_home(&mut self) {
-        if self.sp.connected() && !matches!(self.sp.lists, Fetch::Ready(_) | Fetch::Loading) {
+        let fresh = match self.sp.lists {
+            Fetch::Loading => true,
+            Fetch::Ready(_) => self.sp.lists_at.elapsed() < Duration::from_secs(180),
+            _ => false,
+        };
+        if self.sp.connected() && !fresh {
             self.sp.lists = Fetch::Loading;
             self.sp_ask(|c| spotify::Event::Home(c.home()));
         }
@@ -462,19 +516,20 @@ impl Shell {
         self.sp.songs = Fetch::Loading;
         self.sp.next = None;
         self.sp.total = 0;
-        let id = l.id.clone();
+        self.sp.shown = Some(l.clone());
+        let l = l.clone();
         self.sp_ask(move |c| {
-            let r = c.songs(&id, 0);
-            spotify::Event::Songs(id, 0, r)
+            let r = c.songs(&l, 0);
+            spotify::Event::Songs(l.id, 0, r)
         });
     }
 
     fn sp_more(&mut self) {
-        let (Some(from), Some(id), false) = (self.sp.next, self.sp.open.clone(), self.sp.more) else { return };
+        let (Some(from), Some(l), false) = (self.sp.next, self.sp.shown.clone(), self.sp.more) else { return };
         self.sp.more = true;
         self.sp_ask(move |c| {
-            let r = c.songs(&id, from);
-            spotify::Event::Songs(id, from, r)
+            let r = c.songs(&l, from);
+            spotify::Event::Songs(l.id, from, r)
         });
     }
 
@@ -512,6 +567,7 @@ impl Shell {
             self.sp.pending = false;
             self.sp.left = Some(Instant::now());
             self.sp.send(Cmd::Release);
+            self.track_visuals();
         }
     }
 
@@ -537,10 +593,10 @@ impl Shell {
             }
         };
         let old = self.sp.uri();
-        let active = self.sp.now.as_ref().is_some_and(|n| n.active);
+        let (active, shuffle, repeat) = self.sp.now.as_ref().map_or((false, false, Repeat::Off), |n| (n.active, n.shuffle, n.repeat));
         self.sp_front();
         self.sp.awaiting = Some((old.filter(|o| song.as_ref().is_none_or(|s| s.uri != *o)), Instant::now()));
-        self.sp.now = Some(Now { song, playing: true, position: p.position, active, ..Default::default() });
+        self.sp.now = Some(Now { song, playing: true, position: p.position, active, shuffle, repeat, ..Default::default() });
         self.sp.now_at = Instant::now();
         self.sp.liked = None;
         self.sp.last = Some(p.clone());
@@ -553,7 +609,8 @@ impl Shell {
     /// Plays a playlist from the start or from one of its songs.
     fn sp_play_list(&mut self, l: &List, from: Option<usize>, cx: &mut Context<Self>) {
         let songs = if let Fetch::Ready(s) = &self.sp.songs { s.clone() } else { vec![] };
-        if l.uri.is_empty() {
+        // Spotify can't start liked songs or an artist from a chosen song.
+        if l.uri.is_empty() || l.is_artist() && (from.is_some() || !songs.is_empty()) {
             return self.sp_play_songs(&songs, from.unwrap_or(0), cx);
         }
         let first = songs.get(from.unwrap_or(0)).cloned();
@@ -606,9 +663,50 @@ impl Shell {
         let on = !self.sp.liked.as_ref().is_some_and(|l| l.0 == uri && l.1);
         self.sp_ask(move |c| {
             let r = c.set_liked(&uri, on);
-            spotify::Event::Liked(uri, r)
+            spotify::Event::Saved(uri, r)
         });
         cx.notify();
+    }
+
+    pub(in crate::ui) fn sp_shuffle(&mut self) {
+        if let Some(n) = &mut self.sp.now {
+            n.shuffle = !n.shuffle;
+            let on = n.shuffle;
+            self.sp.send(Cmd::Shuffle(on));
+        }
+    }
+
+    pub(in crate::ui) fn sp_repeat(&mut self) {
+        if let Some(n) = &mut self.sp.now {
+            n.repeat = match n.repeat {
+                Repeat::Off => Repeat::All,
+                Repeat::All => Repeat::One,
+                Repeat::One => Repeat::Off,
+            };
+            let r = n.repeat;
+            self.sp.send(Cmd::Repeat(r));
+        }
+    }
+
+    /// Plays something that is waiting in the queue, and what follows it.
+    fn sp_jump(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(song) = self.sp.queue.get(ix).cloned() else { return };
+        let p = match self.sp.last.clone() {
+            Some(p) if p.context.is_some() => Play { at: Some(song.uri.clone()), position: 0.0, ..p },
+            _ => Play { context: None, uris: self.sp.queue[ix..].iter().map(|s| s.uri.clone()).collect(), at: None, position: 0.0 },
+        };
+        self.sp_start(p, Some(song), cx);
+        cx.notify();
+    }
+
+    /// Colours the window after the song Spotify plays.
+    pub(in crate::ui) fn sp_visuals(&mut self) {
+        let Some(s) = self.sp.now.as_ref().and_then(|n| n.song.clone()) else { return };
+        let Some(cover) = self.cover(s.cover.as_deref()) else { return };
+        if self.sp.front && cover != self.tint {
+            self.tint = cover.clone();
+            self.work(move || Msg::Scene(cover.clone(), Arc::new(Scene::new(Some(&cover), ""))));
+        }
     }
 
     // ---- drawing ---------------------------------------------------------
@@ -625,67 +723,111 @@ impl Shell {
         if !self.sp.connected() {
             return self.sp_setup(cx);
         }
-        let head = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(heading("Spotify")).child(note(if self.sp.name.is_empty() {
-                "Your playlists and liked songs".to_string()
-            } else {
-                self.sp.name.clone()
-            })))
-            .child(Self::sp_link("sp-open", "https://open.spotify.com".into(), cx))
-            .child(pill("sp-out", None, "Disconnect", false).on_click(cx.listener(|this, _, _, cx| this.sp_disconnect(cx))));
-        let page = div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(head).children(self.sp_player_setup(cx));
-        let n = match &self.sp.lists {
-            Fetch::Ready(l) => l.len() + 1,
-            Fetch::Failed(e) => return page.child(self.retry("re-sp", &e.clone(), cx, |s, _| s.sp_home())).into_any_element(),
-            _ => return page.child(note("Loading your playlists…")).into_any_element(),
-        };
-        page.child(
-            uniform_list("sp-lists", n, cx.processor(|this, r: std::ops::Range<usize>, _, cx| r.filter_map(|i| this.sp_list_row(i, cx)).collect::<Vec<_>>()))
-                .flex_1()
-                .min_h_0()
-                .pb(px(28.)),
-        )
-        .into_any_element()
+        let name = self.sp.lib.name.clone();
+        let setup = self.sp_player_setup(cx);
+        let ready = setup.is_none();
+        Self::scroll("sp-account")
+            .child(div().child(heading("Spotify")).child(note(if name.is_empty() { "Connected".to_string() } else { format!("Connected as {name}") })))
+            .children(setup)
+            .when(ready, |d| d.child(note("Everything is set up. Your playlists, albums and artists are in the library on the left.")))
+            .children(if let Fetch::Failed(e) = &self.sp.lists { Some(self.retry("re-sp", &e.clone(), cx, |s, _| s.sp_home())) } else { None })
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(Self::sp_link("sp-open", "https://open.spotify.com".into(), cx))
+                    .child(pill("sp-out", None, "Disconnect", false).on_click(cx.listener(|this, _, _, cx| this.sp_disconnect(cx)))),
+            )
+            .into_any_element()
     }
 
-    fn sp_list_row(&mut self, i: usize, cx: &mut Cx) -> Option<AnyElement> {
-        let l = match (i, &self.sp.lists) {
-            (0, _) => List::liked(),
-            (_, Fetch::Ready(l)) => l.get(i - 1)?.clone(),
-            _ => return None,
-        };
-        let pic = if i == 0 {
-            div().size(px(46.)).flex_none().flex().items_center().justify_center().rounded(px(4.)).bg(ink(0.10)).child(icon("heart-on", 20., ink(0.9)))
-        } else {
-            art(self.cover(l.cover.as_deref()), &l.id, 46., 4., false)
-        };
-        let sub = match (i, l.total) {
-            (0, _) => "Playlist".to_string(),
-            (_, 0) => l.owner.clone(),
-            (_, n) => format!("{} · {}", l.owner, songs(n as usize)),
-        };
-        Some(
-            div()
-                .id(("sp-list", i))
-                .h(px(ROW))
-                .w_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .rounded(px(CORNER))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink(0.05)))
-                .child(pic)
-                .child(two_lines(l.title.clone(), sub, ink(TEXT)))
-                .on_click(cx.listener(move |this, _, _, cx| this.go(View::SpotifyList(l.clone()), cx)))
-                .into_any_element(),
-        )
+    /// Spotify on the Home page: liked songs, playlists and albums.
+    pub(super) fn sp_shelves(&mut self, cx: &mut Cx) -> Vec<AnyElement> {
+        let mut out: Vec<AnyElement> = self.sp_player_setup(cx).map(IntoElement::into_any_element).into_iter().collect();
+        if self.sp.lib.name.is_empty() {
+            out.push(match &self.sp.lists {
+                Fetch::Failed(e) => self.retry("re-sp-home", &e.clone(), cx, |s, _| s.sp_home()).into_any_element(),
+                _ => self.blanks(1).into_any_element(),
+            });
+            return out;
+        }
+        let cols = if self.page_w > 760.0 { 4 } else { 2 };
+        let w = ((self.page_w - 10.0 * (cols as f32 - 1.0)) / cols as f32).floor();
+        let lists: Vec<List> = std::iter::once(List::liked()).chain(self.sp.lib.lists.iter().cloned()).take(cols * 2).collect();
+        let tiles: Vec<_> = lists
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let pic = if i == 0 {
+                    div()
+                        .size(px(42.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(linear_gradient(145., linear_color_stop(rgb(0x6b5cff), 0.), linear_color_stop(rgb(0x9fd0ff), 1.)))
+                        .child(icon("heart-on", 19., white()))
+                } else {
+                    art(self.cover(l.cover.as_deref()), &l.id, 42., 4., false)
+                };
+                div()
+                    .id(("sp-tile", i))
+                    .w(px(w))
+                    .h(px(56.))
+                    .pl(px(7.))
+                    .pr(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .rounded(px(12.))
+                    .bg(card())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(card_lit()))
+                    .child(pic)
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(l.title.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go(View::SpotifyList(l.clone()), cx)))
+            })
+            .collect();
+        out.push(div().flex().flex_none().flex_wrap().gap(px(10.)).children(tiles).into_any_element());
+        let (n, _) = self.fit();
+        let more: Vec<List> = self.sp.lib.lists.iter().skip(cols * 2 - 1).take(n).cloned().collect();
+        let albums: Vec<List> = self.sp.lib.albums.iter().take(n).cloned().collect();
+        for (title, tag, l) in [("Your albums", "sp-alb", albums), ("More playlists", "sp-more", more)] {
+            if !l.is_empty() {
+                let cards = self.sp_cards(tag, l, cx);
+                out.push(div().flex().flex_col().flex_none().gap(px(14.)).child(section(title)).child(cards).into_any_element());
+            }
+        }
+        out
     }
+
+    fn sp_cards(&mut self, tag: &'static str, lists: Vec<List>, cx: &mut Cx) -> Div {
+        let w = self.fit().1;
+        let cards = lists
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let sub = if l.owner.is_empty() { songs(l.total as usize) } else { l.owner.clone() };
+                div()
+                    .id((tag, i))
+                    .w(px(w))
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.86))
+                    .child(art(self.cover(l.cover.as_deref()), &l.id, w, 8., true))
+                    .child(div().mt(px(10.)).truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(l.title.clone()))
+                    .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
+                    .on_click(cx.listener(move |this, _, _, cx| this.go(View::SpotifyList(l.clone()), cx)))
+            })
+            .collect();
+        Self::row_of(cards)
+    }
+
+    pub(super) fn sp_link_now(&self, cx: &mut Cx) -> Option<Stateful<Div>> {
+        Some(Self::sp_link("sp-now-open", self.sp.song()?.0.url, cx))
+    }
+
 
     /// What is still missing before songs can play, if anything.
     fn sp_player_setup(&mut self, cx: &mut Cx) -> Option<Div> {
@@ -733,50 +875,102 @@ impl Shell {
         Some(surface().flex_none().child(body.relative().p(px(18.))))
     }
 
-    /// What Spotify plays now and next.
-    pub(super) fn sp_queue(&mut self) -> AnyElement {
-        let now = self.sp.now.as_ref().and_then(|n| n.song.clone());
-        let next = self.sp.queue.clone();
-        let accent = self.accent();
-        let title = |t: &'static str| div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section(t));
-        let mut row = |s: &Song, on: bool| {
-            let cover = self.cover(s.cover.as_deref());
-            div()
-                .w_full()
-                .h(px(56.))
-                .flex_none()
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(art(cover, &s.album, 42., 4., false))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(if on { accent } else { ink(TEXT) }).child(s.title.clone()))
-                        .child(div().truncate().text_size(px(12.)).text_color(ink(SOFT)).child(s.artist.clone())),
-                )
-                .child(div().flex_none().text_size(px(12.5)).text_color(ink(SOFT)).child(clock(s.secs)))
-        };
-        let current = now.map(|s| row(&s, true));
-        let rows: Vec<_> = next.iter().map(|s| row(s, false)).collect();
+    fn sp_queue_row(&mut self, s: &Song, ix: Option<usize>, cx: &mut Cx) -> Stateful<Div> {
+        let (cover, accent, playing) = (self.cover(s.cover.as_deref()), self.accent(), self.sp_playing());
         div()
-            .id("sp-queue")
+            .id(("sp-q", ix.map_or(0, |i| i + 1)))
+            .group("row")
+            .w_full()
+            .h(px(54.))
+            .flex_none()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(CORNER))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink(0.06)))
+            .child(lead(100_000 + ix.unwrap_or(0), ix.map_or(String::new(), |i| (i + 1).to_string()), ix.is_none(), playing, accent))
+            .child(art(cover, &s.album, 40., 4., false))
+            .child(two_lines(s.title.clone(), s.artist.clone(), if ix.is_none() { accent } else { ink(TEXT) }))
+            .child(div().flex_none().text_size(px(12.5)).text_color(ink(SOFT)).child(clock(s.secs)))
+            .on_click(cx.listener(move |this, _, _, cx| match ix {
+                Some(i) => this.sp_jump(i, cx),
+                None => this.sp_toggle(cx),
+            }))
+    }
+
+    /// What comes next on Spotify.
+    pub(super) fn sp_next(&mut self, cx: &mut Cx) -> AnyElement {
+        let next = self.sp.queue.clone();
+        let rows: Vec<_> = next.iter().enumerate().map(|(i, s)| self.sp_queue_row(s, Some(i), cx)).collect();
+        div()
+            .id("sp-next")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(title("Now playing"))
-            .children(current)
-            .when(!rows.is_empty(), |d| d.child(title("Next up").mt(px(8.))))
+            .when(rows.is_empty(), |d| d.child(div().px(px(6.)).child(note("Nothing is waiting."))))
             .children(rows)
             .into_any_element()
     }
 
+    /// What Spotify plays now and next.
+    pub(super) fn sp_queue(&mut self, cx: &mut Cx) -> AnyElement {
+        let title = |t: &'static str| div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section(t));
+        let current = self.sp.song().map(|(s, _)| self.sp_queue_row(&s, None, cx));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(title("Now playing"))
+            .children(current)
+            .child(title("Up next").mt(px(8.)))
+            .child(self.sp_next(cx))
+            .into_any_element()
+    }
+
+    /// Connects with a Client ID that was just copied.
+    fn sp_paste(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        self.sp.field.update(cx, |i, cx| i.set_text(text.trim().get(..64).unwrap_or(text.trim()), cx));
+        self.sp_connect(cx);
+    }
+
     fn sp_setup(&mut self, cx: &mut Cx) -> AnyElement {
+        let waiting = matches!(self.sp.login, Fetch::Loading);
+        let status = match &self.sp.login {
+            Fetch::Loading => Some("Finish signing in on the Spotify page that opened in your browser.".to_string()),
+            Fetch::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
+        let cancel = pill("sp-cancel", None, "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+            this.sp.cancel.store(true, Relaxed);
+            this.sp.login = Fetch::Idle;
+            cx.notify();
+        }));
+        let page = Self::scroll("sp-setup")
+            .gap(px(24.))
+            .child(div().child(heading("Spotify")).child(note("Your playlists, liked songs and search, played right here in lossless. You need Spotify Premium.")));
+        if spotify::BUILT_IN.is_some() && !self.sp.own_id {
+            return page
+                .children(status.map(note))
+                .child(div().flex().gap(px(8.)).map(|d| {
+                    if waiting {
+                        return d.child(cancel);
+                    }
+                    d.child(pill("sp-connect", None, "Connect Spotify", true).on_click(cx.listener(|this, _, _, cx| this.sp_connect(cx)))).child(
+                        pill("sp-own", None, "Use my own Client ID", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.sp.own_id = true;
+                            cx.notify();
+                        })),
+                    )
+                }))
+                .into_any_element();
+        }
         let step = |n: &'static str, body: Div| {
             div()
                 .flex()
@@ -784,61 +978,66 @@ impl Shell {
                 .child(div().size(px(26.)).flex_none().flex().items_center().justify_center().rounded_full().bg(ink(0.10)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(n))
                 .child(body.flex_1().min_w_0().flex().flex_col().items_start().gap(px(10.)))
         };
-        let waiting = matches!(self.sp.login, Fetch::Loading);
-        let status = match &self.sp.login {
-            Fetch::Loading => Some("Finish signing in on the Spotify page that opened in your browser.".to_string()),
-            Fetch::Failed(e) => Some(e.clone()),
-            _ => None,
-        };
-        Self::scroll("sp-setup")
-            .gap(px(24.))
-            .child(div().child(heading("Spotify")).child(note("Your playlists, liked songs and search, played right here without the Spotify app. You need Spotify Premium.")))
-            .child(step(
-                "1",
-                div().child(note("Create an app in the Spotify developer dashboard and choose Web API.")).child(
-                    pill("sp-dash", None, "Open dashboard", false).on_click(cx.listener(|_, _, _, cx| cx.open_url("https://developer.spotify.com/dashboard"))),
-                ),
-            ))
-            .child(step(
-                "2",
-                div().child(note("Add this redirect URI to it.")).child(
-                    div().flex().items_center().gap(px(10.)).child(div().text_size(px(14.)).child(spotify::REDIRECT)).child(pill("sp-copy", None, "Copy", false).on_click(cx.listener(|this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(spotify::REDIRECT.into()));
-                        this.say("Copied");
-                        cx.notify();
-                    }))),
-                ),
-            ))
-            .child(step(
-                "3",
-                div()
-                    .child(note("Paste the app's Client ID. Never enter the Client Secret, it isn't needed."))
-                    .child(field(&self.sp.field).w_full().max_w(px(420.)))
-                    .children(status.map(note))
-                    .child(if waiting {
-                        pill("sp-cancel", None, "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                            this.sp.cancel.store(true, Relaxed);
-                            this.sp.login = Fetch::Idle;
-                            cx.notify();
-                        }))
-                    } else {
-                        pill("sp-connect", None, "Connect", true).on_click(cx.listener(|this, _, _, cx| this.sp_connect(cx)))
-                    }),
-            ))
-            .into_any_element()
+        page.child(step(
+            "1",
+            div()
+                .child(note(format!("Create an app in the Spotify dashboard and choose Web API. Its redirect URI is {}, copied for you when the page opens.", spotify::REDIRECT)))
+                .child(pill("sp-dash", None, "Open dashboard", false).on_click(cx.listener(|this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(spotify::REDIRECT.into()));
+                    this.say("The redirect URI is copied. Paste it on the Spotify page.");
+                    cx.open_url("https://developer.spotify.com/dashboard");
+                    cx.notify();
+                }))),
+        ))
+        .child(step(
+            "2",
+            div()
+                .child(note("Copy the app's Client ID and come back. The Client Secret isn't needed, so never enter it."))
+                .child(field(&self.sp.field).w_full().max_w(px(420.)))
+                .children(status.map(note))
+                .child(if waiting {
+                    div().child(cancel)
+                } else {
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(pill("sp-paste", None, "Paste and connect", true).on_click(cx.listener(|this, _, _, cx| this.sp_paste(cx))))
+                        .child(pill("sp-connect", None, "Connect", false).on_click(cx.listener(|this, _, _, cx| this.sp_connect(cx))))
+                }),
+        ))
+        .into_any_element()
     }
 
     pub(super) fn sp_list_page(&mut self, l: List, cx: &mut Cx) -> AnyElement {
         let cover = self.cover(l.cover.as_deref());
         let count = if self.sp.total > 0 { songs(self.sp.total as usize) } else { String::new() };
-        let facts = [l.owner.clone(), count].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let kind = match () {
+            _ if l.is_artist() => "Artist",
+            _ if l.is_album() => "Album",
+            _ => "Playlist",
+        };
+        let facts = [kind.to_string(), l.owner.clone(), count].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let (to_play, url) = (l.clone(), l.url.clone());
         let head = div()
             .flex()
             .flex_none()
             .items_end()
             .gap(px(22.))
-            .when(l.cover.is_some(), |d| d.child(art(cover, &l.id, 132., 4., true)))
+            .when(l.is_artist(), |d| d.child(monogram(&l.title, 132.)))
+            .when(l.id.is_empty(), |d| {
+                d.child(
+                    div()
+                        .size(px(132.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(18.))
+                        .bg(linear_gradient(145., linear_color_stop(rgb(0x6b5cff), 0.), linear_color_stop(rgb(0x9fd0ff), 1.)))
+                        .child(icon("heart-on", 52., white())),
+                )
+            })
+            .when(l.cover.is_some(), |d| d.child(art(cover, &l.id, 132., 8., true)))
             .child(
                 div().flex_1().min_w_0().flex().flex_col().gap(px(10.)).child(div().child(heading(l.title.clone())).child(note(facts))).child(
                     div()
@@ -859,7 +1058,7 @@ impl Shell {
             _ => return page.child(note("Loading songs…")).into_any_element(),
         };
         let rows = n + self.sp.next.is_some() as usize;
-        page.child(
+        page.child(columns(self.page_w > 640.0 && !l.is_album(), 0.)).child(
             uniform_list(
                 "sp-songs",
                 rows,
@@ -916,8 +1115,10 @@ impl Shell {
         let now = self.sp.front && self.sp.now.as_ref().and_then(|n| n.song.as_ref()).is_some_and(|n| n.uri == s.uri);
         let cover = self.cover(s.cover.as_deref());
         let color = if now { self.accent() } else { ink(TEXT) };
+        let in_album = matches!(&self.view, View::SpotifyList(l) if l.is_album());
         div()
             .id(("sp-song", ix))
+            .group("row")
             .h(px(ROW))
             .w_full()
             .flex_none()
@@ -928,9 +1129,10 @@ impl Shell {
             .rounded(px(CORNER))
             .cursor_pointer()
             .map(|d| if now { d.bg(ink(0.05)) } else { d.hover(|s| s.bg(ink(0.05))) })
-            .child(art(cover, &s.album, 44., 4., false))
+            .child(lead(ix, (ix + 1).to_string(), now, self.sp_playing(), self.accent()))
+            .child(art(cover, &s.album, 42., 4., false))
             .child(two_lines(s.title.clone(), s.artist.clone(), color))
-            .when(self.page_w > 640.0, |d| d.child(div().w(relative(0.3)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(s.album.clone())))
+            .when(self.page_w > 640.0 && !in_album, |d| d.child(div().w(relative(0.26)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(s.album.clone())))
             .child(div().w(px(46.)).flex_none().flex().justify_end().text_size(px(13.)).text_color(ink(SOFT)).child(clock(s.secs)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if now { this.sp_toggle(cx) } else { play(this, cx) }
@@ -939,124 +1141,4 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The player bar while Spotify plays.
-    pub(super) fn sp_capsule(&mut self, wide: bool, cx: &mut Cx) -> Div {
-        let now = self.sp.now.clone();
-        let song = now.as_ref().and_then(|n| n.song.clone());
-        let accent = self.accent();
-        let liked = song.as_ref().is_some_and(|s| self.sp.liked.as_ref().is_some_and(|l| l.0 == s.uri && l.1));
-        let left = match &song {
-            Some(s) => {
-                let cover = self.cover(s.cover.as_deref());
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(13.))
-                            .child(art(cover, &s.album, 56., 4., false))
-                            .child(two_lines(s.title.clone(), s.artist.clone(), ink(TEXT)).max_w(px(if wide { 210. } else { 120. }))),
-                    )
-                    .child(
-                        icon_btn("sp-like", if liked { "heart-on" } else { "heart" }, "Save to Liked Songs on Spotify", if liked { accent } else { ink(0.8) })
-                            .on_click(cx.listener(|this, _, _, cx| this.sp_like(cx))),
-                    )
-            }
-            None => note("Nothing is playing on Spotify").flex().items_center(),
-        };
-        let playing = self.sp_playing();
-        let (next, prev) = now.as_ref().map_or((false, false), |n| (n.can_next, n.can_prev));
-        let skip = |id: &'static str, label: &'static str, on: bool, forward: bool, cx: &mut Cx| {
-            icon_btn(id, id, label, ink(if on { 0.85 } else { 0.25 })).on_click(cx.listener(move |this, _, _, _| this.sp_skip(forward)))
-        };
-        let (at, end) = self.times();
-        let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
-        let center = div()
-            .w(relative(0.42))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(skip("prev", "Previous", prev, false, cx))
-                    .child(
-                        div()
-                            .id("sp-toggle")
-                            .size(px(38.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(ink(0.95))
-                            .hover(|s| s.bg(white()))
-                            .child(icon(if playing { "pause" } else { "play" }, 17.5, black().opacity(0.88)))
-                            .on_click(cx.listener(|this, _, _, cx| this.sp_toggle(cx))),
-                    )
-                    .child(skip("next", "Next", next, true, cx)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(12.))
-                    .text_color(ink(SOFT))
-                    .child(time(at).justify_end())
-                    .child(self.wave_bar(Drag::Seek, cx))
-                    .child(time(end)),
-            );
-        let url = song.map_or("https://open.spotify.com".into(), |s| s.url);
-        let (label, color) = match &now {
-            Some(n) if !n.quality.is_empty() => (n.quality.clone(), ink(if n.lossless { TEXT } else { SOFT })),
-            _ => (String::new(), ink(SOFT)),
-        };
-        let right = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(10.))
-            .child(
-                div()
-                    .id("sp-now-open")
-                    .min_w_0()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ink(0.1)))
-                    .tooltip(tip("View on Spotify"))
-                    .text_size(px(13.))
-                    .line_height(px(17.))
-                    .when(!label.is_empty(), |d| d.child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(color).child(label)))
-                    .child(div().text_size(px(12.)).text_color(ink(SOFT)).child("Spotify"))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
-            )
-            .child(self.side_btn("b-queue", "queue", "Queue", Side::Queue, cx))
-            .child(self.volume(cx));
-        surface().h(px(88.)).flex_none().child(
-            div()
-                .relative()
-                .size_full()
-                .pl(px(16.))
-                .pr(px(20.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(left.flex_1().min_w_0())
-                .child(center)
-                .child(right.flex_1().min_w_0()),
-        )
-    }
 }

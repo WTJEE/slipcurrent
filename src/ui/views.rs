@@ -11,14 +11,59 @@ use crate::downloads::JobState;
 use crate::glass::{MENU, slab};
 
 const TEXT: f32 = 0.95;
-const SOFT: f32 = 0.62;
-const FAINT: f32 = 0.46;
+const SOFT: f32 = 0.66;
+const FAINT: f32 = 0.50;
 const CORNER: f32 = 10.0;
 const GAP: f32 = 18.0;
-const ROW: f32 = 58.0;
+/// Between the panels, and from them to the edge of the window.
+const SEAM: f32 = 10.0;
+/// From the edge of the middle panel to what is in it.
+const PAD: f32 = 28.0;
+const ROW: f32 = 56.0;
 
 fn ink(a: f32) -> Hsla {
     white().opacity(a)
+}
+
+/// A quick, slightly elastic movement.
+fn spring() -> SpringAnimation {
+    SpringAnimation::new(SpringConfig::new(380., 32., 1.))
+}
+
+/// Lets something appear: it fades in while rising by `rise`.
+fn arrive<E: Styled + IntoElement + 'static>(e: E, id: impl Into<ElementId>, ms: u64, rise: f32) -> AnimationElement<E> {
+    e.with_animation(id, Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint()), move |e, t| e.opacity(t).top(px(rise * (1.0 - t))))
+}
+
+/// The little moving bars that mark the song being played.
+fn bars(_id: impl Into<ElementId>, color: Hsla, on: bool) -> AnyElement {
+    canvas(|_, _, _| (), move |b, _, window, _| {
+        if on {
+            // Moving ones are drawn by the frame, so that nothing else has to be.
+            BARS.with_borrow_mut(|v| v.push((b, window.content_mask(), color)));
+        } else {
+            paint_bars(b, color, None, window);
+        }
+    })
+    .w(px(18.))
+    .h(px(16.))
+    .flex_none()
+    .into_any_element()
+}
+
+thread_local! {
+    /// Where the interface wants moving bars, renewed whenever it is drawn.
+    static BARS: RefCell<Vec<(Bounds<Pixels>, ContentMask<Pixels>, Hsla)>> = const { RefCell::new(vec![]) };
+}
+
+/// Four small bars, dancing by the clock or lying low.
+fn paint_bars(b: Bounds<Pixels>, color: Hsla, time: Option<f32>, window: &mut Window) {
+    for i in 0..4 {
+        let k = i as f32;
+        let high = time.map_or(4.0, |t| 3.0 + 13.0 * (0.5 + 0.5 * (t * (5.2 + 1.3 * ((k * 1.7) % 2.0)) + k * 2.1).sin()) * (0.65 + 0.35 * (t * 2.3 + k).sin().abs()));
+        let at = Bounds::new(point(b.left() + px(k * 5.0), b.bottom() - px(high)), size(px(3.), px(high)));
+        window.paint_quad(fill(at, color).corner_radii(px(1.5)));
+    }
 }
 
 struct Tip(SharedString);
@@ -93,6 +138,23 @@ fn art(path: Option<String>, name: &str, size_px: f32, radius: f32, large: bool)
     }
 }
 
+/// Stands in for a portrait.
+fn monogram(name: &str, size_px: f32) -> Div {
+    let hue = md5::compute(name).0[0] as f32 / 255.0;
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(hsla(hue, 0.30, 0.30, 1.))
+        .text_size(px(size_px * 0.4))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink(0.88))
+        .child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+}
+
 fn two_lines(title: String, sub: String, color: Hsla) -> Div {
     div()
         .flex_1()
@@ -101,17 +163,98 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
+/// The colour of the panels around the black middle, and of cards lying on it.
+fn panel() -> Hsla {
+    rgb(0x121215).into()
+}
+
+pub(super) fn card() -> Hsla {
+    rgb(0x1a1a1f).into()
+}
+
+pub(super) fn card_lit() -> Hsla {
+    rgb(0x26262d).into()
+}
+
 /// A quiet flat surface. Only things that float over content are glass.
 fn surface() -> Div {
-    div().relative().rounded(px(16.)).bg(ink(0.038))
+    div().relative().rounded(px(16.)).bg(panel()).border_1().border_color(ink(0.055))
+}
+
+/// Names of the columns above a list of songs.
+fn columns(album: bool, end: f32) -> Div {
+    div()
+        .h(px(28.))
+        .flex_none()
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .border_b_1()
+        .border_color(ink(0.07))
+        .text_size(px(12.))
+        .text_color(ink(FAINT))
+        .child(div().w(px(24.)).flex_none().flex().justify_center().child("#"))
+        .child(div().flex_1().child("Title"))
+        .when(album, |d| d.child(div().w(relative(0.26)).child("Album")))
+        .child(div().w(px(46.)).flex_none().flex().justify_end().mr(px(end)).child("Time"))
+}
+
+/// Start of a song row: its number, the moving bars while it plays, a play button under the pointer.
+fn lead(ix: usize, no: String, current: bool, playing: bool, accent: Hsla) -> Div {
+    let still = div().text_size(px(13.)).text_color(ink(FAINT)).child(no);
+    div()
+        .relative()
+        .w(px(24.))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().group_hover("row", |s| s.invisible()).child(if current { bars(("bars", ix), accent, playing) } else { still.into_any_element() }))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .invisible()
+                .group_hover("row", |s| s.visible())
+                .child(icon(if current && playing { "pause" } else { "play" }, 14., ink(TEXT))),
+        )
+}
+
+/// What the player shows, wherever the song comes from.
+struct NowCard {
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    cover: Option<String>,
+    key: String,
+    liked: bool,
+}
+
+/// One line of the library.
+#[derive(Clone)]
+enum Item {
+    Head(&'static str),
+    SpLiked,
+    Sp(crate::spotify::List),
+    Liked,
+    Files,
+    Playlist(usize),
+    Album(usize),
+    Artist(usize),
 }
 
 fn heading(s: impl Into<SharedString>) -> Div {
-    div().flex_none().text_size(px(30.)).line_height(px(40.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).truncate().child(s.into())
+    div().flex_none().text_size(px(40.)).line_height(px(50.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).truncate().child(s.into())
 }
 
 fn section(s: impl Into<SharedString>) -> Div {
-    div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(s.into())
+    div().text_size(px(18.)).line_height(px(26.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(s.into())
 }
 
 fn note(s: impl Into<SharedString>) -> Div {
@@ -145,8 +288,7 @@ fn switch(id: &'static str, on: bool) -> Stateful<Div> {
         .rounded_full()
         .cursor_pointer()
         .bg(if on { rgb(0x2fc658).into() } else { ink(0.16) })
-        .when(on, |d| d.justify_end())
-        .child(div().w(px(24.)).h(px(20.)).rounded_full().bg(white()).shadow_sm())
+        .child(div().w(px(24.)).h(px(20.)).rounded_full().bg(white()).shadow_sm().with_spring((id, 1usize), spring().to(on), |d, p| d.ml(px(14.0 * p.0))))
 }
 
 /// Hour of the day where the user is.
@@ -191,7 +333,7 @@ impl Shell {
 
     /// A rounded holder for a few controls.
     fn chip() -> Div {
-        div().relative().h(px(42.)).flex_none().rounded_full().bg(ink(0.06))
+        div().relative().h(px(42.)).flex_none().rounded_full().bg(card())
     }
 
     fn top_bar(&self, cx: &mut Cx) -> Div {
@@ -208,7 +350,7 @@ impl Shell {
             .gap(px(12.))
             .child(
                 div()
-                    .w(px(self.side_w.0 - 12.0 + GAP))
+                    .w(px(self.side_w.0 - 12.0 + SEAM))
                     .h_full()
                     .pl(px(12.))
                     .flex_none()
@@ -275,24 +417,69 @@ impl Shell {
     // ---- sidebar ---------------------------------------------------------
 
     fn nav_item(&self, id: usize, name: &str, label: &'static str, to: View, cx: &mut Cx) -> Stateful<Div> {
-        let on = self.view == to || to == View::Spotify && matches!(self.view, View::SpotifyList(_));
+        let on = self.view == to;
         div()
             .id(("nav", id))
-            .h(px(40.))
+            .h(px(38.))
             .px(px(12.))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(13.))
-            .rounded(px(14.))
+            .gap(px(12.))
+            .rounded(px(12.))
             .cursor_pointer()
-            .text_size(px(14.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ink(if on { TEXT } else { 0.74 }))
-            .map(|d| if on { d.bg(ink(0.10)) } else { d.hover(|s| s.bg(ink(0.06))) })
-            .child(icon(name, 20., if on { self.accent() } else { ink(0.74) }))
+            .text_size(px(14.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ink(if on { TEXT } else { 0.72 }))
+            .map(|d| if on { d.bg(ink(0.09)) } else { d.hover(|s| s.bg(ink(0.05))) })
+            .child(icon(name, 19., if on { self.accent() } else { ink(0.72) }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
+    }
+
+    /// A row of choices of equal width. The highlight slides to the chosen one.
+    fn segmented(id: &'static str, w: f32, items: Vec<&'static str>, on: Option<usize>, cx: &mut Cx, f: impl Fn(&mut Shell, usize, &mut Cx) + Clone + 'static) -> Div {
+        const H: f32 = 30.0;
+        div()
+            .relative()
+            .flex_none()
+            .w(px(w * items.len() as f32 + 6.0))
+            .h(px(H + 6.0))
+            .p(px(3.))
+            .rounded_full()
+            .bg(ink(0.07))
+            .children(on.map(|on| {
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .w(px(w))
+                    .h(px(H))
+                    .rounded_full()
+                    .bg(ink(0.92))
+                    .shadow_sm()
+                    .with_spring((id, 1000usize), spring().to(px(3.0 + w * on as f32)), |d, x| d.left(x))
+            }))
+            .child(div().relative().flex().children(items.into_iter().enumerate().map(|(i, label)| {
+                let f = f.clone();
+                div()
+                    .id((id, i))
+                    .w(px(w))
+                    .h(px(H))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .map(|d| if on == Some(i) { d.text_color(black().opacity(0.88)) } else { d.text_color(ink(0.74)).hover(|s| s.text_color(ink(TEXT))) })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        f(this, i, cx);
+                        cx.notify();
+                    }))
+            })))
     }
 
     /// One of a set of choices.
@@ -318,111 +505,155 @@ impl Shell {
         div().flex().flex_none().gap(px(8.))
     }
 
-    fn sidebar(&self, cx: &mut Cx) -> Div {
-        let shelf = |id: usize, label: &'static str, s: Shelf, cx: &mut Cx| {
-            Self::segment(("shelf", id), label, self.shelf == s).when(self.side_w.0 < 240.0, |d| d.px(px(9.)).text_size(px(12.))).on_click(cx.listener(move |this, _, _, cx| {
-                this.shelf = s;
-                cx.notify();
-            }))
+    /// Everything on the open shelf. What Spotify has comes first, then what is on this computer.
+    fn shelf_items(&self) -> Vec<Item> {
+        let sp = self.sp.connected();
+        let lib = &self.sp.lib;
+        let (mut out, own): (Vec<Item>, Vec<Item>) = match self.shelf {
+            Shelf::Playlists => {
+                let mut own = vec![];
+                if !sp || !self.state.liked.is_empty() {
+                    own.push(Item::Liked);
+                }
+                if !sp || !self.lib.is_empty() {
+                    own.push(Item::Files);
+                }
+                own.extend((0..self.state.playlists.len()).map(Item::Playlist));
+                let online = if sp { std::iter::once(Item::SpLiked).chain(lib.lists.iter().cloned().map(Item::Sp)).collect() } else { vec![] };
+                (online, own)
+            }
+            Shelf::Albums => (lib.albums.iter().cloned().map(Item::Sp).collect(), (0..self.albums.len()).map(Item::Album).collect()),
+            Shelf::Artists => (lib.artists.iter().cloned().map(Item::Sp).collect(), (0..self.artists.len()).map(Item::Artist).collect()),
         };
-        let n = match self.shelf {
-            Shelf::Playlists => self.state.playlists.len() + 2,
-            Shelf::Albums => self.albums.len(),
-            Shelf::Artists => self.artists.len(),
-        };
-        surface().w(px(self.side_w.0)).flex_none().h_full().child(
-            div()
-                .relative()
-                .size_full()
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(self.nav_item(0, "home", "Home", View::Home, cx))
-                .child(self.nav_item(1, "search", "Search", View::Search, cx))
-                .child(self.nav_item(2, "songs", "Spotify", View::Spotify, cx))
-                .child(
-                    div()
-                        .mt(px(14.))
-                        .mb(px(6.))
-                        .pl(px(12.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Library"))
-                        .child(icon_btn("new-pl", "plus", "New playlist", ink(0.8)).on_click(cx.listener(|this, _, w, cx| this.open_dialog(Dialog::NewPlaylist(vec![]), w, cx)))),
-                )
-                .child(
-                    Self::choices()
-                        .px(px(6.))
-                        .mb(px(10.))
-                        .child(shelf(0, "Playlists", Shelf::Playlists, cx))
-                        .child(shelf(1, "Albums", Shelf::Albums, cx))
-                        .child(shelf(2, "Artists", Shelf::Artists, cx)),
-                )
-                .when(n == 0, |d| {
-                    d.child(
-                        div().px(px(10.)).pt(px(6.)).flex().flex_col().items_start().gap(px(12.)).child(note("Music from your computer will show up here.")).child(
-                            pill("side-add", Some("folder"), "Add folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
-                        ),
-                    )
-                })
-                .child(
-                    uniform_list("shelf", n, cx.processor(|this, r: std::ops::Range<usize>, _, cx| r.filter_map(|i| this.shelf_row(i, cx)).collect::<Vec<_>>()))
-                        .flex_1()
-                        .min_h_0(),
-                ),
-        )
+        if !out.is_empty() && !own.is_empty() {
+            out.push(Item::Head("On this computer"));
+        }
+        out.extend(own);
+        out
     }
 
-    fn shelf_row(&mut self, i: usize, cx: &mut Cx) -> Option<AnyElement> {
+    fn sidebar(&self, cx: &mut Cx) -> Div {
+        let items = Rc::new(self.shelf_items());
+        let w = ((self.side_w.0 - 22.0 - 6.0) / 3.0).floor();
+        let on = match self.shelf {
+            Shelf::Playlists => 0,
+            Shelf::Albums => 1,
+            Shelf::Artists => 2,
+        };
+        let empty = if self.sp.connected() { "Albums you save on Spotify and music from your computer show up here." } else { "Music from your computer will show up here." };
+        let floor = panel();
+        surface().w(px(self.side_w.0)).flex_none().h_full().p(px(10.)).pb_0().flex().flex_col().gap(px(2.))
+            .child(self.nav_item(0, "home", "Home", View::Home, cx))
+            .child(self.nav_item(1, "search", "Search", View::Search, cx))
+            .when(!self.sp.connected() || self.sp.unfinished(self.state.spotify_player), |d| {
+                d.child(self.nav_item(2, "songs", if self.sp.connected() { "Finish Spotify setup" } else { "Connect Spotify" }, View::Spotify, cx))
+            })
+            .child(
+                div()
+                    .mt(px(14.))
+                    .mb(px(4.))
+                    .pl(px(12.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(ink(SOFT)).child("Library"))
+                    .child(icon_btn("new-pl", "plus", "New playlist on this computer", ink(0.7)).on_click(cx.listener(|this, _, w, cx| this.open_dialog(Dialog::NewPlaylist(vec![]), w, cx)))),
+            )
+            .child(Self::segmented("shelf", w, vec!["Playlists", "Albums", "Artists"], Some(on), cx, |this, i, _| {
+                this.shelf = [Shelf::Playlists, Shelf::Albums, Shelf::Artists][i];
+            }).mb(px(8.)))
+            .when(items.is_empty(), |d| {
+                d.child(
+                    div().px(px(12.)).pt(px(6.)).flex().flex_col().items_start().gap(px(12.)).child(note(empty)).child(
+                        pill("side-add", Some("folder"), "Add folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            ("shelf-list", on),
+                            items.len(),
+                            cx.processor(move |this, r: std::ops::Range<usize>, _, cx| r.filter_map(|i| this.shelf_row(i, items.get(i)?.clone(), cx)).collect::<Vec<_>>()),
+                        )
+                        .size_full()
+                        .pb(px(20.)),
+                    )
+                    .child(div().absolute().bottom_0().left_0().w_full().h(px(28.)).bg(linear_gradient(0., linear_color_stop(floor, 0.), linear_color_stop(floor.opacity(0.), 1.)))),
+            )
+    }
+
+    fn shelf_row(&mut self, i: usize, item: Item, cx: &mut Cx) -> Option<AnyElement> {
         let symbol = |name: &str, a: u32, b: u32| {
             div()
-                .size(px(46.))
+                .size(px(42.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(8.))
                 .bg(linear_gradient(145., linear_color_stop(rgb(a), 0.), linear_color_stop(rgb(b), 1.)))
-                .child(icon(name, 21., white()))
+                .child(icon(name, 19., white()))
         };
-        let (pic, title, sub, to) = match self.shelf {
-            Shelf::Playlists if i == 0 => (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), format!("Playlist · {}", songs(self.state.liked.len())), View::Liked),
-            Shelf::Playlists if i == 1 => (symbol("songs", 0x1f6fe5, 0x3cc3d8), "Local files".into(), songs(self.lib.len()), View::Songs),
-            Shelf::Playlists => {
-                let p = self.state.playlists.get(i - 2)?;
+        let (pic, title, sub, to) = match item {
+            Item::Head(t) => {
+                return Some(div().h(px(54.)).px(px(12.)).pb(px(8.)).flex().items_end().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(ink(SOFT)).child(t).into_any_element());
+            }
+            Item::SpLiked => {
+                let n = self.sp.lib.liked as usize;
+                (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), if n > 0 { songs(n) } else { "Spotify".into() }, View::SpotifyList(crate::spotify::List::liked()))
+            }
+            Item::Sp(l) if l.is_artist() => (monogram(&l.title, 42.), l.title.clone(), "Artist".into(), View::SpotifyList(l)),
+            Item::Sp(l) => {
+                let sub = match l.total {
+                    _ if l.is_album() => l.owner.clone(),
+                    0 => l.owner.clone(),
+                    n => songs(n as usize),
+                };
+                (art(self.cover(l.cover.as_deref()), &l.id, 42., 4., false), l.title.clone(), sub, View::SpotifyList(l))
+            }
+            Item::Liked => (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), songs(self.state.liked.len()), View::Liked),
+            Item::Files => (symbol("songs", 0x1f6fe5, 0x3cc3d8), "Local files".into(), songs(self.lib.len()), View::Songs),
+            Item::Playlist(i) => {
+                let p = self.state.playlists.get(i)?;
                 let (id, name, n) = (p.id, p.name.clone(), p.tracks.len());
                 let first = p.tracks.first().map(|t| (t.cover.clone(), t.album_key()));
                 let pic = match first {
-                    Some((c, key)) => art(self.cover(c.as_deref()), &key, 46., 8., false),
+                    Some((c, key)) => art(self.cover(c.as_deref()), &key, 42., 8., false),
                     None => symbol("list", 0x4a5264, 0x333a48),
                 };
-                (pic, name, format!("Playlist · {}", songs(n)), View::Playlist(id))
+                (pic, name, songs(n), View::Playlist(id))
             }
-            Shelf::Albums => {
+            Item::Album(i) => {
                 let a = self.albums.get(i)?.clone();
-                (art(self.cover(a.cover.as_deref()), &a.key, 46., 8., false), a.title, a.artist, View::Album(a.key))
+                (art(self.cover(a.cover.as_deref()), &a.key, 42., 8., false), a.title, a.artist, View::Album(a.key))
             }
-            Shelf::Artists => {
+            Item::Artist(i) => {
                 let (name, n, c) = self.artists.get(i)?.clone();
-                (art(self.cover(c.as_deref()), &name, 46., 23., false), name.clone(), songs(n), View::Artist(name))
+                (art(self.cover(c.as_deref()), &name, 42., 21., false), name.clone(), songs(n), View::Artist(name))
             }
         };
-        let on = self.view == to;
+        let on = match (&self.view, &to) {
+            (View::SpotifyList(a), View::SpotifyList(b)) => a.uri == b.uri,
+            (a, b) => a == b,
+        };
         Some(
             div()
                 .id(("sh", i))
-                .h(px(58.))
+                .h(px(54.))
                 .w_full()
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .rounded(px(14.))
+                .gap(px(11.))
+                .rounded(px(12.))
                 .cursor_pointer()
-                .map(|d| if on { d.bg(ink(0.10)) } else { d.hover(|s| s.bg(ink(0.06))) })
+                .map(|d| if on { d.bg(ink(0.09)) } else { d.hover(|s| s.bg(ink(0.05))) })
                 .child(pic)
                 .child(two_lines(title, sub, if on { self.accent() } else { ink(TEXT) }))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
@@ -455,7 +686,7 @@ impl Shell {
     }
 
     fn track_row(&mut self, ix: usize, t: &Track, numbered: bool, cx: &mut Cx) -> AnyElement {
-        let current = self.current.as_ref().is_some_and(|c| c.id == t.id);
+        let current = !self.sp.front && self.current.as_ref().is_some_and(|c| c.id == t.id);
         let accent = self.accent();
         let cover = self.cover(t.cover.as_deref());
         let liked = self.is_liked(&t.id);
@@ -490,17 +721,8 @@ impl Shell {
                 this.menu = Some(Menu { track: t2.clone(), at: e.position, queue_ix: None });
                 cx.notify();
             }))
-            .map(|d| {
-                if numbered {
-                    d.child(
-                        div().w(px(28.)).flex().justify_center().text_size(px(13.5)).text_color(if current { accent } else { ink(SOFT) }).child(
-                            if current && self.status.playing { icon("wave", 18., accent).into_any_element() } else { t.no.to_string().into_any_element() },
-                        ),
-                    )
-                } else {
-                    d.child(art(cover, &t.album_key(), 44., 7., false))
-                }
-            })
+            .child(lead(ix, if numbered { t.no.to_string() } else { (ix + 1).to_string() }, current, self.status.playing && !self.sp.front, accent))
+            .when(!numbered, |d| d.child(art(cover, &t.album_key(), 42., 6., false)))
             .child(
                 div()
                     .flex_1()
@@ -515,7 +737,7 @@ impl Shell {
                     )
                     .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(t.artist.clone())),
             )
-            .when(!numbered && self.page_w > 780.0, |d| d.child(div().w(relative(0.24)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(album)))
+            .when(!numbered && self.page_w > 780.0, |d| d.child(div().w(relative(0.26)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(album)))
             .when(self.page_w > 560.0, |d| {
                 d.child(div().w(px(86.)).flex_none().truncate().text_size(px(12.)).text_color(ink(FAINT)).child(if t.lossless() { t.quality() } else { String::new() }))
             })
@@ -541,7 +763,7 @@ impl Shell {
     }
 
     fn track_list(&mut self, numbered: bool, cx: &mut Cx) -> AnyElement {
-        uniform_list(
+        let list = uniform_list(
             "tracks",
             self.list.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
@@ -552,8 +774,16 @@ impl Shell {
         .flex_1()
         .min_h_0()
         .w_full()
-        .pb(px(28.))
-        .into_any_element()
+        .pt(px(6.))
+        .pb(px(28.));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(!self.list.is_empty(), |d| d.child(columns(!numbered && self.page_w > 780.0, 46.)))
+            .child(list)
+            .into_any_element()
     }
 
     fn list_actions(&self, cx: &mut Cx) -> Div {
@@ -592,7 +822,7 @@ impl Shell {
 
     /// How many cards fit in a row, and how wide each one is.
     fn fit(&self) -> (usize, f32) {
-        let n = ((self.page_w + GAP) / (158.0 + GAP)).floor().max(2.0);
+        let n = ((self.page_w + GAP) / (146.0 + GAP)).floor().max(2.0);
         (n as usize, ((self.page_w - GAP * (n - 1.0)) / n).floor())
     }
 
@@ -728,7 +958,7 @@ impl Shell {
     }
 
     fn scroll(id: &'static str) -> Stateful<Div> {
-        div().id(id).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(22.)).pb(px(30.))
+        div().id(id).flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(30.)).pb(px(36.))
     }
 
     fn genres(&self, cx: &mut Cx) -> Div {
@@ -830,10 +1060,22 @@ impl Shell {
     }
 
     fn home(&mut self, cx: &mut Cx) -> AnyElement {
-        let mut page = Self::scroll("home").child(heading(match local_hour() {
+        let hello = match local_hour() {
             5..18 => "Good morning",
             _ => "Good evening",
-        }));
+        };
+        let mut page = Self::scroll("home").track_scroll(&self.home_scroll).child(
+            div()
+                .h(px(206.))
+                .flex_none()
+                .flex()
+                .items_end()
+                .child(div().text_size(px((self.page_w / 13.).clamp(40., 60.))).line_height(relative(1.0)).font_weight(FontWeight::BOLD).text_color(white()).child(hello)),
+        );
+
+        if self.sp.connected() {
+            page = page.children(self.sp_shelves(cx));
+        }
 
         let mp3 = self.state.show_mp3;
         let recent: Vec<Track> = self.state.recent.iter().filter(|t| mp3 || !t.mp3_only()).take(if self.page_w > 760.0 { 8 } else { 4 }).cloned().collect();
@@ -854,13 +1096,13 @@ impl Shell {
                         .pr(px(12.))
                         .flex()
                         .items_center()
-                        .gap(px(13.))
-                        .rounded(px(CORNER))
-                        .overflow_hidden()
-                        .bg(ink(0.065))
+                        .pl(px(7.))
+                        .gap(px(12.))
+                        .rounded(px(12.))
+                        .bg(card())
                         .cursor_pointer()
-                        .hover(|s| s.bg(ink(0.13)))
-                        .child(art(cover, &t.album_key(), 56., CORNER, false))
+                        .hover(|s| s.bg(card_lit()))
+                        .child(art(cover, &t.album_key(), 42., 6., false))
                         .child(two_lines(t.title.clone(), t.artist.clone(), color))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let mp3 = this.state.show_mp3;
@@ -869,7 +1111,15 @@ impl Shell {
                         }))
                 })
                 .collect();
-            page = page.child(div().flex().flex_none().flex_wrap().gap(px(10.)).children(tiles));
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(14.))
+                    .when(self.sp.connected(), |d| d.child(section("Recently played from other sources")))
+                    .child(div().flex().flex_none().flex_wrap().gap(px(10.)).children(tiles)),
+            );
         }
 
         if mp3 {
@@ -935,13 +1185,13 @@ impl Shell {
         if self.sp.connected() {
             tabs.insert(0, ("Spotify", Tab::Spotify));
         }
-        let head = div().flex().flex_none().child(Self::choices().children(tabs.into_iter().enumerate().map(|(i, (label, tab))| {
-            Self::segment(("tab", i), label, self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
-                this.tab = tab;
-                this.run_search(cx);
-                this.refresh_list(cx);
-            }))
-        })));
+        let on = tabs.iter().position(|t| t.1 == self.tab);
+        let which: Vec<Tab> = tabs.iter().map(|t| t.1).collect();
+        let head = div().flex().flex_none().child(Self::segmented("tab", 96., tabs.iter().map(|t| t.0).collect(), on, cx, move |this, i, cx| {
+            this.tab = which[i];
+            this.run_search(cx);
+            this.refresh_list(cx);
+        }));
         let body = match self.tab {
             Tab::Online => match &self.online {
                 Fetch::Failed(e) => self.retry("re-search", &e.clone(), cx, |s, cx| s.run_search(cx)).into_any_element(),
@@ -1165,76 +1415,179 @@ impl Shell {
             .child(sw)
     }
 
-    fn sound_page(&mut self, cx: &mut Cx) -> AnyElement {
+    /// What happens to the sound between the source and the sound card.
+    fn signal_path(&self) -> Div {
         let accent = self.accent();
-        let (dsp, out) = (self.state.dsp.clone(), self.state.output.clone());
         let step = |label: &'static str, value: String| {
             div()
                 .flex_1()
                 .min_w_0()
-                .p(px(14.))
-                .rounded(px(16.))
+                .p(px(16.))
+                .rounded(px(18.))
                 .bg(ink(0.05))
                 .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(label))
-                .child(div().mt(px(3.)).text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(value))
+                .child(div().mt(px(3.)).text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(value))
         };
-        let path = match (&self.status.path, self.current.is_some() && !self.restored && !self.sp.front) {
-            (Some(p), true) => {
-                let s = &self.status.source;
-                let khz = |r: u32| format!("{} kHz", r as f64 / 1000.0);
-                let mut work = vec![];
-                if p.resampled {
-                    work.push(format!("Converted to {}", khz(p.rate)));
-                }
-                if dsp.eq_active() {
-                    work.push("equalizer".into());
-                }
-                if dsp.crossfeed {
-                    work.push("crossfeed".into());
-                }
-                if dsp.replay_gain {
-                    work.push("ReplayGain".into());
-                }
-                if dsp.volume_gain() != 1.0 {
-                    work.push("volume".into());
-                }
-                let bits = s.bits.map(|b| format!("{b} bit, ")).unwrap_or_else(|| "lossy, ".into());
+        let row = |steps: [Div; 3], good: bool, text: String| {
+            div().flex().flex_col().gap(px(12.)).child(div().flex().gap(px(10.)).children(steps)).child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(step("Source", format!("{} {bits}{}", s.codec.to_uppercase(), khz(s.rate))))
-                            .child(step("Processing", if work.is_empty() { "None".into() } else { format!("{}, 64 bit", work.join(", ")) }))
-                            .child(step("Output", format!("{}, {}, {}", if p.exclusive { "Exclusive" } else { "Shared" }, p.bits, khz(p.rate)))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .text_size(px(13.5))
-                            .text_color(if p.bit_perfect { accent } else { ink(SOFT) })
-                            .when(p.bit_perfect, |d| d.child(icon("check", 17., accent)))
-                            .child(if p.bit_perfect {
-                                "Bit-perfect: your DAC gets exactly the samples in the file."
-                            } else if !p.exclusive {
-                                "Sound goes through the Windows mixer. Turn on exclusive mode to bypass it."
-                            } else if s.bits.is_none() {
-                                "This file is lossy. Look for a FLAC version for full quality."
-                            } else if p.resampled && !out.upsample {
-                                "Your device doesn't accept this file's sample rate, so it's converted to the closest one it supports."
-                            } else {
-                                "Sound is being processed. For bit-perfect output, set full volume and turn off effects."
-                            }),
-                    )
-            }
-            _ if self.sp.front => note("Spotify's player sends this song to your sound card itself, with the output settings below. The effects don't apply to it."),
-            _ => note("Play something to see what happens to the sound on its way out."),
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(13.5))
+                    .text_color(if good { accent } else { ink(SOFT) })
+                    .when(good, |d| d.child(icon("check", 17., accent)))
+                    .child(text),
+            )
         };
+        let (dsp, out) = (&self.state.dsp, &self.state.output);
+        if self.sp.front {
+            let Some((label, lossless)) = self.sp.quality() else { return note("Waiting for Spotify to say what it plays.") };
+            let even = self.state.spotify_loudness;
+            let work = if even > 0 { format!("Volume levelling, {}", crate::soloist::LOUDNESS[even].0.to_lowercase()) } else { "None".into() };
+            let text = match (lossless, out.exclusive) {
+                (true, true) => "Lossless, straight to your sound card.",
+                (true, false) => "Lossless from Spotify, then through the Windows mixer. Exclusive mode skips the mixer.",
+                _ if self.state.spotify_quality == 0 => "Spotify is sending less than lossless. Check that your plan includes it and that this song has it.",
+                _ => "Choose Lossless below for full quality.",
+            };
+            return row([step("Source", label), step("Processing", work), step("Output", if out.exclusive { "Exclusive".into() } else { "Shared".into() })], lossless && out.exclusive, text.into());
+        }
+        let (Some(p), true) = (&self.status.path, self.current.is_some() && !self.restored) else {
+            return note("Play something to see what happens to the sound on its way out.");
+        };
+        let s = &self.status.source;
+        let khz = |r: u32| format!("{} kHz", r as f64 / 1000.0);
+        let mut work = vec![];
+        if p.resampled {
+            work.push(format!("Converted to {}", khz(p.rate)));
+        }
+        for (on, name) in [
+            (dsp.eq_active(), "tone"),
+            (dsp.width > 0.0, "width"),
+            (dsp.boost > 0.0, "loudness"),
+            (dsp.crossfeed, "crossfeed"),
+            (dsp.replay_gain, "ReplayGain"),
+            (dsp.volume_gain() != 1.0, "volume"),
+        ] {
+            if on {
+                work.push(name.into());
+            }
+        }
+        let bits = s.bits.map(|b| format!("{b} bit, ")).unwrap_or_else(|| "lossy, ".into());
+        let text = if p.bit_perfect {
+            "Bit-perfect: your DAC gets exactly the samples in the file."
+        } else if !p.exclusive {
+            "Sound goes through the Windows mixer. Exclusive mode skips it."
+        } else if s.bits.is_none() {
+            "This file is lossy. Look for a FLAC version for full quality."
+        } else if p.resampled && !out.upsample {
+            "Your device doesn't accept this file's sample rate, so it's converted to the closest one it supports."
+        } else {
+            "Sound is being processed. For bit-perfect output, choose Purest sound and set full volume."
+        };
+        row(
+            [
+                step("Source", format!("{} {bits}{}", s.codec.to_uppercase(), khz(s.rate))),
+                step("Processing", if work.is_empty() { "None".into() } else { format!("{}, 64 bit", work.join(", ")) }),
+                step("Output", format!("{}, {}, {}", if p.exclusive { "Exclusive" } else { "Shared" }, p.bits, khz(p.rate))),
+            ],
+            p.bit_perfect,
+            text.into(),
+        )
+    }
+
+    /// Tall sliders that shape the sound, and ready-made mixes of them.
+    fn tuning(&self, cx: &mut Cx) -> Div {
+        let d = &self.state.dsp;
+        let db = |v: f64| if v == 0.0 { "0 dB".to_string() } else { format!("{v:+.1} dB") };
+        let pct = |v: f64| if v == 0.0 { "Off".to_string() } else { format!("{:.0}%", v * 100.0) };
+        let knobs = [
+            ("Bass", (d.tone[0] / 16.0 + 0.5) as f32, db(d.tone[0]), 0x3b82f6),
+            ("Vocals", (d.tone[1] / 16.0 + 0.5) as f32, db(d.tone[1]), 0x34c759),
+            ("Treble", (d.tone[2] / 16.0 + 0.5) as f32, db(d.tone[2]), 0xffc53d),
+            ("Width", d.width as f32, pct(d.width), 0xff8a3d),
+            ("Loudness", d.boost as f32, pct(d.boost), 0xff5147),
+        ];
+        const TALL: f32 = 168.0;
+        let knobs = knobs.into_iter().enumerate().map(|(i, (name, level, value, color))| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(9.))
+                .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(value))
+                .child(
+                    div()
+                        .id(("tone", i))
+                        .relative()
+                        .w(px(72.))
+                        .h(px(TALL))
+                        .rounded(px(24.))
+                        .overflow_hidden()
+                        .bg(ink(0.07))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink(0.10)))
+                        .child(self.measure(Drag::Tone(i)))
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .w_full()
+                                .rounded(px(24.))
+                                .bg(rgb(color))
+                                .with_spring(("tone-fill", i), spring().to(level.clamp(0.0, 1.0)).with_epsilon(0.001), |d, v| d.h(px(TALL * v.clamp(0.0, 1.0)))),
+                        )
+                        // Tone controls rest in the middle.
+                        .when(i < 3, |d| d.child(div().absolute().top(px(TALL / 2.0 - 1.0)).left(px(26.)).w(px(20.)).h(px(2.)).rounded_full().bg(ink(0.55))))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            if e.click_count == 2 {
+                                let d = &mut this.state.dsp;
+                                match i {
+                                    0..3 => d.tone[i] = 0.0,
+                                    3 => d.width = 0.0,
+                                    _ => d.boost = 0.0,
+                                }
+                                this.push_dsp();
+                                cx.notify();
+                            } else {
+                                this.start_drag(Drag::Tone(i), e.position, cx)
+                            }
+                        })),
+                )
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(name))
+        });
+        const MIXES: [(&str, [f64; 3], f64, f64); 7] = [
+            ("Off", [0.0; 3], 0.0, 0.0),
+            ("Deep bass", [7.0, 0.0, 0.5], 0.0, 0.3),
+            ("Club", [6.0, -1.0, 3.0], 0.25, 0.6),
+            ("Vocals", [-2.0, 4.0, 1.0], 0.0, 0.2),
+            ("Bright", [0.0, 0.5, 5.0], 0.0, 0.2),
+            ("Wide", [1.5, 0.0, 1.5], 0.8, 0.3),
+            ("Quiet hours", [4.0, 1.5, 3.0], 0.0, 0.9),
+        ];
+        let mixes = MIXES.iter().enumerate().map(|(i, (name, tone, width, boost))| {
+            let on = d.tone == *tone && d.width == *width && d.boost == *boost;
+            Self::segment(("mix", i), name, on).on_click(cx.listener(move |this, _, _, cx| {
+                let d = &mut this.state.dsp;
+                (d.tone, d.width, d.boost) = (*tone, *width, *boost);
+                this.push_dsp();
+                cx.notify();
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(div().flex().flex_wrap().gap(px(8.)).children(mixes))
+            .child(div().flex().gap(px(14.)).children(knobs))
+    }
+
+    fn sound_page(&mut self, cx: &mut Cx) -> AnyElement {
+        let accent = self.accent();
+        let (dsp, out) = (self.state.dsp.clone(), self.state.output.clone());
+        let purest = out.exclusive && !out.upsample && !dsp.colours() && self.state.spotify_quality == 0 && self.state.spotify_loudness == 0;
 
         let mut devices = vec![(None, "Windows default device".to_string())];
         devices.extend(self.devices.iter().map(|d| (Some(d.id.clone()), d.name.clone())));
@@ -1254,7 +1607,7 @@ impl Shell {
                     .cursor_pointer()
                     .text_size(px(14.))
                     .text_color(ink(if on { TEXT } else { 0.76 }))
-                    .map(|d| if on { d.bg(ink(0.13)) } else { d.hover(|s| s.bg(ink(0.07))) })
+                    .map(|d| if on { d.bg(ink(0.09)) } else { d.hover(|s| s.bg(ink(0.05))) })
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .when(on, |d| d.child(icon("check", 17., accent)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1271,7 +1624,6 @@ impl Shell {
             .map(|(i, f)| {
                 let g = dsp.eq[i];
                 let frac = (g / 24.0) as f32;
-                let color = if dsp.eq_on { accent } else { ink(0.4) };
                 div()
                     .flex_1()
                     .flex()
@@ -1287,80 +1639,116 @@ impl Shell {
                             .h(px(150.))
                             .cursor_pointer()
                             .child(self.measure(Drag::Eq(i)))
-                            .child(div().absolute().left(px(15.)).top_0().w(px(4.)).h_full().rounded_full().bg(ink(0.15)))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(15.))
-                                    .w(px(4.))
-                                    .rounded_full()
-                                    .bg(color)
-                                    .top(relative(if frac > 0.0 { 0.5 - frac } else { 0.5 }))
-                                    .h(relative(frac.abs())),
-                            )
+                            .child(div().absolute().left(px(15.)).top_0().w(px(4.)).h_full().rounded_full().bg(ink(0.12)))
+                            .child(div().absolute().left(px(15.)).w(px(4.)).rounded_full().bg(accent).top(relative(if frac > 0.0 { 0.5 - frac } else { 0.5 })).h(relative(frac.abs())))
                             .child(div().absolute().left(px(9.)).top(relative(0.5 - frac)).mt(px(-8.)).size(px(16.)).rounded_full().bg(white()).shadow_md())
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| this.start_drag(Drag::Eq(i), e.position, cx))),
                     )
                     .child(div().text_size(px(12.)).text_color(ink(SOFT)).child(if *f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") }))
             })
             .collect();
-        const PRESETS: [(&str, [f64; 10]); 5] = [
-            ("Flat", [0.0; 10]),
-            ("Bass boost", [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            ("Vocals", [-2.0, -1.5, -1.0, 0.5, 2.0, 3.0, 3.0, 2.0, 0.5, 0.0]),
-            ("Bright", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.5, 2.5, 3.5, 4.0]),
-            ("Low volume", [5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.5, 1.5, 3.0, 4.0]),
-        ];
-        let presets: Vec<_> = PRESETS
-            .iter()
-            .enumerate()
-            .map(|(i, (n, v))| {
-                pill(("preset", i), None, *n, false).on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.dsp.eq = *v;
-                    this.state.dsp.eq_on = i != 0;
-                    this.push_dsp();
-                    cx.notify();
-                }))
-            })
-            .collect();
+
+        let choice = |title: &'static str, text: &'static str, c: Div| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(14.))
+                .child(div().flex_1().min_w(px(240.)).child(div().text_size(px(14.5)).font_weight(FontWeight::MEDIUM).child(title)).child(note(text)))
+                .child(c)
+        };
+        let group = |title: &'static str| div().flex().flex_col().gap(px(16.)).child(section(title));
 
         Self::scroll("sound")
-            .gap(px(26.))
-            .child(div().flex().flex_col().gap(px(14.)).child(heading("Sound")).child(path))
+            .gap(px(30.))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(section("Output"))
+                    .child(div().flex().items_center().justify_between().child(heading("Sound")).child(if purest {
+                        div().flex().items_center().gap(px(7.)).text_size(px(13.5)).text_color(accent).child(icon("check", 17., accent)).child("Purest sound is on").into_any_element()
+                    } else {
+                        pill("purest", None, "Purest sound", true)
+                            .tooltip(tip("Lossless, exclusive mode, every effect off"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.dsp = this.state.dsp.pure();
+                                (this.state.spotify_quality, this.state.spotify_loudness) = (0, 0);
+                                (this.state.output.exclusive, this.state.output.upsample) = (true, false);
+                                this.push_dsp();
+                                this.push_output();
+                                this.say("Lossless, exclusive mode, every effect off. Other apps are silent while music plays.");
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    }))
+                    .child(self.signal_path()),
+            )
+            .when(self.sp.connected(), |d| {
+                let (q, l) = (self.state.spotify_quality, self.state.spotify_loudness);
+                d.child(
+                    group("Spotify")
+                        .child(choice(
+                            "Quality",
+                            "The most Spotify may send. A change interrupts the song for a moment.",
+                            Self::segmented("sp-quality", 86., crate::soloist::QUALITY.iter().map(|q| q.0).collect(), Some(q), cx, |this, i, _| {
+                                if this.state.spotify_quality != i {
+                                    this.state.spotify_quality = i;
+                                    this.dirty = true;
+                                    this.sp_restart();
+                                }
+                            }),
+                        ))
+                        .child(choice(
+                            "Volume levelling",
+                            "Plays every song about equally loud. Loud is the strongest, Off leaves songs as they are.",
+                            Self::segmented("sp-loud", 86., crate::soloist::LOUDNESS.iter().map(|l| l.0).collect(), Some(l), cx, |this, i, _| {
+                                if this.state.spotify_loudness != i {
+                                    this.state.spotify_loudness = i;
+                                    this.dirty = true;
+                                    this.sp_restart();
+                                }
+                            }),
+                        )),
+                )
+            })
+            .child(
+                group("Tune your sound")
+                    .child(note(if self.sp.connected() {
+                        "For your files, concerts and server. Spotify doesn't allow apps to change its sound. Double-click a slider to reset it."
+                    } else {
+                        "Double-click a slider to reset it."
+                    }))
+                    .child(self.tuning(cx)),
+            )
+            .child(
+                group("Output")
                     .child(self.option(
                         "Exclusive mode",
-                        "Bypasses the Windows mixer and matches your DAC to the song. Other apps go silent while music plays.",
+                        "Skips the Windows mixer and matches your DAC to the song. Other apps are silent while music plays.",
                         switch("sw-ex", out.exclusive).on_click(cx.listener(|this, _, _, cx| {
                             this.state.output.exclusive ^= true;
                             this.push_output();
                             cx.notify();
                         })),
                     ))
-                    .children(out.exclusive.then(|| self.option(
-                        "Upsampling",
-                        "Converts to the highest multiple your DAC accepts (64-bit sinc filter). Helps some DACs, but output is no longer bit-perfect.",
-                        switch("sw-up", out.upsample).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.output.upsample ^= true;
-                            this.push_output();
-                            cx.notify();
-                        })),
-                    )))
+                    .children(out.exclusive.then(|| {
+                        self.option(
+                            "Upsampling",
+                            "Converts to the highest multiple your DAC accepts (64-bit sinc filter). Helps some DACs, but output is no longer bit-perfect. Doesn't affect Spotify.",
+                            switch("sw-up", out.upsample).on_click(cx.listener(|this, _, _, cx| {
+                                this.state.output.upsample ^= true;
+                                this.push_output();
+                                cx.notify();
+                            })),
+                        )
+                    }))
                     .child(div().flex().flex_col().gap(px(2.)).children(devices)),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(section("Effects"))
+                group("Fine tuning")
                     .child(self.option(
-                        "Volume levelling",
+                        "Volume levelling for files",
                         "Uses ReplayGain tags in your files, without compressing dynamics.",
                         switch("sw-rg", dsp.replay_gain).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.replay_gain ^= true;
@@ -1378,16 +1766,21 @@ impl Shell {
                         })),
                     ))
                     .child(self.option(
-                        "Equalizer",
-                        "Ten bands, ±12 dB each. Headroom is set automatically to avoid clipping.",
+                        "Ten-band equalizer",
+                        "Adds to the sliders above, ±12 dB per band. Headroom is set automatically to avoid clipping.",
                         switch("sw-eq", dsp.eq_on).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.eq_on ^= true;
                             this.push_dsp();
                             cx.notify();
                         })),
                     ))
-                    .child(div().flex().max_w(px(680.)).children(bands))
-                    .child(div().flex().flex_wrap().gap(px(8.)).children(presets)),
+                    .when(dsp.eq_on, |d| {
+                        d.child(div().flex().max_w(px(680.)).children(bands)).child(div().flex().child(pill("eq-flat", None, "Reset", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.state.dsp.eq = [0.0; 10];
+                            this.push_dsp();
+                            cx.notify();
+                        }))))
+                    }),
             )
             .into_any_element()
     }
@@ -1454,6 +1847,20 @@ impl Shell {
                 div()
                     .flex()
                     .flex_col()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(section("Spotify"))
+                    .child(note(match (self.sp.connected(), self.sp.lib.name.as_str()) {
+                        (false, _) => "Not connected.".to_string(),
+                        (_, "") => "Connected.".into(),
+                        (_, name) => format!("Connected as {name}."),
+                    }))
+                    .child(pill("set-sp", None, if self.sp.connected() { "Account" } else { "Connect" }, false).on_click(cx.listener(|this, _, _, cx| this.go(View::Spotify, cx)))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
                     .gap(px(10.))
                     .child(section("Music folders"))
                     .children(folders)
@@ -1497,6 +1904,15 @@ impl Shell {
                     ),
             )
             .child(self.option(
+                "Moving background",
+                "Waves of light that move while music plays. Off keeps them still.",
+                switch("sw-still", !self.state.still).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.still ^= true;
+                    this.dirty = true;
+                    cx.notify();
+                })),
+            ))
+            .child(self.option(
                 "Show MP3 songs from Audius",
                 "Independent artists, at 320 kbps at most. Off keeps Slipcurrent to lossless sources and your own files.",
                 switch("sw-mp3", self.state.show_mp3).on_click(cx.listener(|this, _, _, cx| this.set_show_mp3(!this.state.show_mp3, cx))),
@@ -1535,7 +1951,7 @@ impl Shell {
 
     fn side_panel(&mut self, side: Side, cx: &mut Cx) -> Div {
         let body = match side {
-            Side::Queue if self.sp.front => self.sp_queue(),
+            Side::Queue if self.sp.front => self.sp_queue(cx),
             Side::Queue => {
                 let pos = self.state.queue_pos;
                 let n = self.state.queue.len().saturating_sub(pos);
@@ -1709,8 +2125,7 @@ impl Shell {
     // ---- player ----------------------------------------------------------
 
     fn wave_bar(&self, d: Drag, cx: &mut Cx) -> Stateful<Div> {
-        let peaks = self.wave.clone();
-        let (p, accent, big) = (self.progress(), self.accent(), d == Drag::BigSeek);
+        let (p, big) = (self.progress(), d == Drag::BigSeek);
         let group = if big { "seek-big" } else { "seek" };
         div()
             .id(group)
@@ -1722,7 +2137,7 @@ impl Shell {
             .cursor_pointer()
             .child(self.measure(d))
             .child(canvas(|_, _, _| (), move |b, _, window, _| {
-                if big { viz::paint_wave(b, peaks.as_deref(), p, accent, window) } else { viz::paint_line(b, p, ink(0.95), window) }
+                viz::paint_line(b, p, ink(0.95), window);
             }).absolute().inset_0().size_full())
             .when(!big, |d| {
                 d.child(div().absolute().top(px(6.)).left(relative(p)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white()).invisible().group_hover(group, |s| s.visible()))
@@ -1737,61 +2152,69 @@ impl Shell {
 
     fn transport(&self, big: bool, cx: &mut Cx) -> Div {
         let accent = self.accent();
-        let st = &self.state;
-        let dim = ink(0.85);
-        let size_px = if big { 56. } else { 38. };
-        let playing = self.status.playing;
+        let sp = self.sp.front;
+        let playing = if sp { self.sp_playing() } else { self.status.playing };
+        let waiting = !sp && playing && self.status.buffering;
+        let (shuffle, repeat, can_next, can_prev) = if sp { self.sp.modes() } else { (self.state.shuffle, self.state.repeat, true, true) };
+        let k = if big { 1.5 } else { 1.0 };
+        let glyph = |id: &'static str, name: &'static str, tipped: &'static str, size_px: f32, color: Hsla| {
+            div()
+                .id(id)
+                .size(px(38.0 * k))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.bg(ink(0.08)))
+                .active(|s| s.bg(ink(0.16)).opacity(0.7))
+                .tooltip(tip(tipped))
+                .child(icon(name, size_px * k, color))
+        };
+        let mode = |on: bool| if on { accent } else { ink(FAINT) };
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if big { 14. } else { 8. }))
-            .child(icon_btn("shuffle", "shuffle", "Shuffle (S)", if st.shuffle { accent } else { ink(FAINT) }).on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))))
-            .child(icon_btn("prev", "prev", "Previous", dim).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
+            .gap(px(4. * k))
+            .child(icon_btn("shuffle", "shuffle", "Shuffle (S)", mode(shuffle)).on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_shuffle(cx);
+                cx.notify();
+            })))
+            .child(glyph("prev", "prev", "Previous", 21., ink(if can_prev { 0.92 } else { 0.25 })).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
             .child(
-                div()
-                    .id("play")
-                    .size(px(size_px))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(ink(0.95))
-                    .hover(|s| s.bg(white()))
-                    .active(|s| s.bg(ink(0.8)))
-                    .shadow_md()
-                    .child(icon(if playing { "pause" } else { "play" }, size_px * 0.46, black().opacity(if playing && self.status.buffering { 0.4 } else { 0.88 })))
+                glyph("play", if playing { "pause" } else { "play" }, if playing { "Pause (Space)" } else { "Play (Space)" }, 27., ink(if waiting { 0.45 } else { 1.0 }))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
             )
-            .child(icon_btn("next", "next", "Next", dim).on_click(cx.listener(|this, _, _, cx| this.skip(cx))))
-            .child(
-                icon_btn(
-                    "repeat",
-                    if st.repeat == Repeat::One { "repeat-one" } else { "repeat" },
-                    "Repeat (R)",
-                    if st.repeat == Repeat::Off { ink(FAINT) } else { accent },
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
-            )
+            .child(glyph("next", "next", "Next", 21., ink(if can_next { 0.92 } else { 0.25 })).on_click(cx.listener(|this, _, _, cx| this.skip(cx))))
+            .child(icon_btn("repeat", if repeat == Repeat::One { "repeat-one" } else { "repeat" }, "Repeat (R)", mode(repeat != Repeat::Off)).on_click(cx.listener(|this, _, _, cx| {
+                this.cycle_repeat(cx);
+                cx.notify();
+            })))
     }
 
+    /// What reaches the sound card, as a way to the Sound page.
     fn quality_badge(&self, cx: &mut Cx) -> Option<Stateful<Div>> {
-        let p = self.status.path.as_ref().filter(|_| self.current.is_some() && !self.restored)?;
-        let s = &self.status.source;
-        let khz = s.rate as f64 / 1000.0;
-        let label = match s.bits {
-            Some(b) => format!("{b}/{khz}"),
-            None => match self.current.as_ref().and_then(|t| t.kbps) {
-                Some(k) => format!("{} {k}", s.codec.to_uppercase()),
-                None => s.codec.to_uppercase(),
-            },
-        };
         let accent = self.accent();
-        let (sub, color) = match (p.bit_perfect, p.exclusive) {
-            (true, _) => ("bit-perfect", accent),
-            (_, true) => ("exclusive", ink(SOFT)),
-            _ => ("shared", ink(SOFT)),
+        let (label, sub, color) = if self.sp.front {
+            let (label, lossless) = self.sp.quality()?;
+            (label, if self.state.output.exclusive { "Spotify, exclusive" } else { "Spotify" }, if lossless { accent } else { ink(SOFT) })
+        } else {
+            let p = self.status.path.as_ref().filter(|_| self.current.is_some() && !self.restored)?;
+            let s = &self.status.source;
+            let label = match s.bits {
+                Some(b) => format!("{b}/{}", s.rate as f64 / 1000.0),
+                None => match self.current.as_ref().and_then(|t| t.kbps) {
+                    Some(k) => format!("{} {k}", s.codec.to_uppercase()),
+                    None => s.codec.to_uppercase(),
+                },
+            };
+            match (p.bit_perfect, p.exclusive) {
+                (true, _) => (label, "bit-perfect", accent),
+                (_, true) => (label, "exclusive", ink(SOFT)),
+                _ => (label, "shared", ink(SOFT)),
+            }
         };
         Some(
             div()
@@ -1801,14 +2224,37 @@ impl Shell {
                 .py(px(4.))
                 .rounded(px(12.))
                 .cursor_pointer()
-                .hover(|s| s.bg(ink(0.1)))
-                .tooltip(tip("Signal path"))
-                .text_size(px(13.))
+                .hover(|s| s.bg(ink(0.08)))
+                .tooltip(tip("Sound quality and tuning"))
+                .text_size(px(12.5))
                 .line_height(px(17.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(label))
-                .child(div().text_size(px(12.)).text_color(color).child(sub))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(label))
+                .child(div().text_size(px(11.5)).text_color(color).child(sub))
                 .on_click(cx.listener(|this, _, _, cx| this.go(View::Sound, cx))),
         )
+    }
+
+    fn now_card(&mut self) -> Option<NowCard> {
+        if self.sp.front {
+            let (s, liked) = self.sp.song()?;
+            return Some(NowCard { cover: self.cover(s.cover.as_deref()), id: s.uri, title: s.title, artist: s.artist, key: s.album.clone(), album: s.album, liked });
+        }
+        let t = self.current.clone()?;
+        Some(NowCard { cover: self.cover(t.cover.as_deref()), liked: self.is_liked(&t.id), key: t.album_key(), id: t.id, title: t.title, artist: t.artist, album: t.album })
+    }
+
+    fn like_btn(&self, id: &'static str, liked: bool, size_px: f32, cx: &mut Cx) -> Stateful<Div> {
+        let heart = icon(if liked { "heart-on" } else { "heart" }, size_px, if liked { self.accent() } else { ink(0.7) });
+        icon_btn(id, "", if self.sp.front { "Save to Liked Songs on Spotify (L)" } else { "Like (L)" }, ink(0.))
+            // The heart jumps a little when it fills.
+            .child(div().absolute().child(heart.with_spring((id, 1usize), SpringAnimation::new(SpringConfig::new(420., 14., 1.)).to(liked), move |h, p| h.size(px(size_px * (1.0 + 0.10 * p.0))))))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.sp.front {
+                    this.sp_like(cx)
+                } else if let Some(t) = this.current.clone() {
+                    this.like(&t, cx)
+                }
+            }))
     }
 
     fn volume(&self, cx: &mut Cx) -> Div {
@@ -1850,11 +2296,10 @@ impl Shell {
     }
 
     fn capsule(&mut self, wide: bool, cx: &mut Cx) -> Div {
-        let left = match self.current.clone() {
-            Some(t) => {
-                let cover = self.cover(t.cover.as_deref());
-                let liked = self.is_liked(&t.id);
-                let accent = self.accent();
+        let sp = self.sp.front;
+        let left = match self.now_card() {
+            Some(c) => {
+                let text = two_lines(c.title, c.artist, ink(TEXT)).relative().max_w(px(if wide { 210. } else { 120. }));
                 div()
                     .flex()
                     .items_center()
@@ -1867,56 +2312,46 @@ impl Shell {
                             .items_center()
                             .gap(px(13.))
                             .cursor_pointer()
-                            .tooltip(tip("Open full view"))
-                            .child(art(cover, &t.album_key(), 56., 8., false))
-                            .child(two_lines(t.title.clone(), t.artist.clone(), ink(TEXT)).max_w(px(if wide { 210. } else { 120. })))
+                            .tooltip(tip("Open the player"))
+                            .child(art(c.cover, &c.key, 52., if sp { 4. } else { 8. }, false))
+                            .child(arrive(text, SharedString::from(format!("song-{}", c.id)), 380, 6.))
                             .on_click(cx.listener(|this, _, _, cx| this.go(View::NowPlaying, cx))),
                     )
-                    .child(
-                        icon_btn("like-now", if liked { "heart-on" } else { "heart" }, "Like (L)", if liked { accent } else { ink(0.8) })
-                            .on_click(cx.listener(move |this, _, _, cx| this.like(&t, cx))),
-                    )
+                    .child(self.like_btn("like-now", c.liked, 18., cx))
             }
             None => note("Pick something to play").flex().items_center(),
         };
         let (a, b) = self.times();
         let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
-        let center = div()
-            .w(relative(0.42))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.))
-            .child(self.transport(false, cx))
-            .child(
-                div()
-                    .w_full()
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(12.))
-                    .text_color(ink(SOFT))
-                    .child(time(a).justify_end())
-                    .child(self.wave_bar(Drag::Seek, cx))
-                    .child(time(b)),
-            );
+        let center = div().w(relative(0.40)).flex_none().flex().flex_col().items_center().child(self.transport(false, cx)).child(
+            div()
+                .w_full()
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .text_size(px(11.5))
+                .text_color(ink(FAINT))
+                .child(time(a).justify_end())
+                .child(self.wave_bar(Drag::Seek, cx))
+                .child(time(b)),
+        );
         let right = div()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(4.))
+            .gap(px(2.))
             .when(wide, |d| d.children(self.quality_badge(cx)))
-            .child(self.side_btn("b-lyrics", "lyrics", "Lyrics", Side::Lyrics, cx))
-            .child(self.side_btn("b-queue", "queue", "Queue", Side::Queue, cx))
+            .when(!wide, |d| d.child(icon_btn("b-sound", "sound", "Sound quality and tuning", ink(0.7)).on_click(cx.listener(|this, _, _, cx| this.go(View::Sound, cx)))))
+            .when(!sp, |d| d.child(self.side_btn("b-lyrics", "lyrics", "Lyrics", Side::Lyrics, cx)))
+            .child(self.side_btn("b-queue", "queue", "Up next", Side::Queue, cx))
             .child(self.volume(cx));
-        surface().h(px(88.)).flex_none().child(
+        surface().h(px(82.)).flex_none().child(
             div()
                 .relative()
                 .size_full()
-                .pl(px(16.))
-                .pr(px(26.))
+                .pl(px(15.))
+                .pr(px(24.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -1927,74 +2362,73 @@ impl Shell {
     }
 
     fn now_playing(&mut self, width: f32, height: f32, cx: &mut Cx) -> AnyElement {
-        let Some(t) = self.current.clone() else {
+        let Some(c) = self.now_card() else {
             return div().flex_1().flex().items_center().justify_center().child(note("Nothing is playing.")).into_any_element();
         };
-        let cover = self.cover(t.cover.as_deref());
-        let accent = self.accent();
+        let sp = self.sp.front;
         let (a, b) = self.times();
-        let bands = self.bands.clone();
-        let side = (height - 440.0).clamp(170.0, 420.0);
-        let liked = self.is_liked(&t.id);
-        let (like, get, artist, key) = (t.clone(), t.clone(), t.album_artist.clone(), t.album_key());
-        let long = t.title.chars().count() > 20;
-        let can_get = t.can_download() && self.downloaded(&t).is_none();
-        let facts = if t.album.is_empty() { t.artist.clone() } else { format!("{}  ·  {}", t.artist, t.album) };
+        let playing = if sp { self.sp_playing() } else { self.status.playing };
+        let side = (height - 372.0).min(width * 0.42).clamp(200.0, 520.0);
+        let facts = if c.album.is_empty() || c.album == c.title { c.artist.clone() } else { format!("{}  ·  {}", c.artist, c.album) };
+        let track = self.current.clone().filter(|_| !sp);
+        let get = track.as_ref().filter(|t| t.can_download() && self.downloaded(t).is_none()).cloned();
+        let key = SharedString::from(format!("stage-{}", c.id));
 
-        let hero = div()
+        let picture = art(c.cover.clone(), &c.key, side, if sp { 8. } else { 16. }, true).shadow_xl();
+        let picture = div().size(px(side)).flex_none().flex().items_center().justify_center().child(if sp {
+            // Spotify's artwork is shown as it is, without moving it.
+            picture.into_any_element()
+        } else {
+            // The cover leans back while the music is paused.
+            picture.with_spring("stage-art", spring().to(playing), move |d, p| d.size(px(side * (0.88 + 0.12 * p.0)))).into_any_element()
+        });
+        let words = div()
+            .relative()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .pl(px(26.))
-            .pb(px(20.))
+            .child(div().text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::BOLD).text_color(white()).truncate().child(c.title.clone()))
+            .child(div().text_size(px(15.)).line_height(px(22.)).text_color(ink(0.72)).truncate().child(facts));
+        let time = |s: String| div().flex_none().child(s);
+        let player = div()
+            .w(px(side.max(360.0)))
+            .flex_none()
             .flex()
             .flex_col()
-            .justify_end()
-            .child(art(cover, &key, side, 14., true).shadow_xl().mb(px(24.)))
+            .items_center()
+            .child(picture)
             .child(
                 div()
-                    .flex_none()
-                    .text_size(px(if long { 36. } else { 52. }))
-                    .line_height(px(if long { 46. } else { 66. }))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(white())
-                    .line_clamp(2)
-                    .child(t.title.clone()),
-            )
-            .child(div().flex_none().mt(px(2.)).text_size(px(18.)).text_color(ink(0.84)).truncate().child(facts))
-            .child(
-                div()
+                    .w_full()
+                    .mt(px(22.))
                     .flex()
-                    .flex_none()
                     .items_center()
-                    .mt(px(16.))
-                    .gap(px(10.))
-                    .child(
-                        pill("np-like", Some(if liked { "heart-on" } else { "heart" }), if liked { "Liked songs" } else { "Like" }, true)
-                            .on_click(cx.listener(move |this, _, _, cx| this.like(&like, cx))),
-                    )
-                    .when(can_get, |d| {
-                        d.child(pill("np-get", Some("download"), "Download", false).on_click(cx.listener(move |this, _, _, cx| this.download(vec![get.clone()], cx))))
-                    })
-                    .when(t.is_local(), |d| {
-                        d.child(pill("np-artist", None, "More from this artist", false).on_click(cx.listener(move |this, _, _, cx| this.go(View::Artist(artist.clone()), cx))))
-                    })
-                    .children(self.quality_badge(cx)),
-            );
+                    .gap(px(8.))
+                    .child(arrive(words, key, 520, 10.))
+                    .children(get.map(|t| {
+                        icon_btn("np-get", "download", "Download", ink(0.8)).on_click(cx.listener(move |this, _, _, cx| this.download(vec![t.clone()], cx)))
+                    }))
+                    .child(self.like_btn("np-like", c.liked, 22., cx)),
+            )
+            .child(div().w_full().mt(px(12.)).h(px(if sp { 44. } else { 48. })).flex().child(self.wave_bar(Drag::BigSeek, cx)))
+            .child(div().w_full().mt(px(2.)).flex().justify_between().text_size(px(12.)).text_color(ink(0.6)).child(time(a)).child(time(b)))
+            .child(self.transport(true, cx).mt(px(4.)))
+            .child(div().w_full().mt(px(8.)).h(px(40.)).flex().items_center().justify_between().child(div().ml(px(-10.)).children(self.quality_badge(cx))).child(self.volume(cx)));
 
+        let words_on = self.stage_lyrics && !sp;
+        let tabs = div().flex_none().mb(px(14.)).h(px(36.)).flex().items_center().map(|d| {
+            if sp {
+                return d.child(section("Up next")).child(div().flex_1()).children(self.sp_link_now(cx));
+            }
+            d.child(Self::segmented("stage", 104., vec!["Up next", "Lyrics"], Some(words_on as usize), cx, |this, i, _| this.stage_lyrics = i == 1))
+        });
         let pos = self.state.queue_pos;
         let left = self.state.queue.len().saturating_sub(pos + 1);
-        let tab = |id: usize, label: &'static str, lyrics: bool, cx: &mut Cx| {
-            Self::segment(("stage", id), label, self.stage_lyrics == lyrics).flex_1().on_click(cx.listener(move |this, _, _, cx| {
-                this.stage_lyrics = lyrics;
-                cx.notify();
-            }))
-        };
-        let tabs = Self::choices().mb(px(12.)).child(tab(0, "Next up", false, cx)).child(tab(1, "Lyrics", true, cx));
-        let body = if self.stage_lyrics {
-            div().flex_1().min_h_0().px(px(10.)).pt(px(6.)).flex().flex_col().child(self.lyrics_view(21., cx)).into_any_element()
+        let body = if sp {
+            self.sp_next(cx)
+        } else if words_on {
+            div().flex_1().min_h_0().px(px(6.)).pt(px(6.)).flex().flex_col().child(self.lyrics_view(22., cx)).into_any_element()
         } else if left == 0 {
-            div().px(px(10.)).child(note("This is the last song in the queue.")).into_any_element()
+            div().px(px(6.)).child(note("This is the last song in the queue.")).into_any_element()
         } else {
             uniform_list(
                 "stage-queue",
@@ -2005,53 +2439,14 @@ impl Shell {
             .min_h_0()
             .into_any_element()
         };
-        let panel = div().relative().w(px(if width > 1250.0 { 360. } else { 300. })).flex_none().h_full().rounded(px(18.)).bg(black().opacity(0.20)).child(
-            div().relative().size_full().p(px(14.)).flex().flex_col().child(tabs).child(body),
-        );
+        let panel = div().flex_1().min_w_0().max_w(px(460.)).h(relative(0.92)).flex().flex_col().child(tabs).child(body);
 
-        let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
-        let bar = div().relative().h(px(104.)).flex_none().w_full().rounded(px(18.)).bg(black().opacity(0.20)).child(
-            div()
-                .relative()
-                .size_full()
-                .px(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(26.))
-                .child(self.transport(true, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(52.))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .text_size(px(13.))
-                        .text_color(ink(0.8))
-                        .child(time(a).justify_end())
-                        .child(self.wave_bar(Drag::BigSeek, cx))
-                        .child(time(b)),
-                )
-                .child(self.volume(cx)),
-        );
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(
-                canvas(|_, _, _| (), move |b, _, window, _| viz::paint_current(b, &bands, accent, window))
-                    .absolute()
-                    .bottom(px(-14.))
-                    .left(px(-14.))
-                    .right(px(-14.))
-                    .h(relative(0.55)),
-            )
-            .child(div().relative().flex_1().min_h_0().pt(px(12.)).flex().gap(px(24.)).child(hero).child(panel))
-            .child(bar)
+            .child(div().relative().size_full().px(px(24.)).flex().items_center().justify_center().gap(px(if width > 1200.0 { 88. } else { 44. })).child(player).child(panel))
             .into_any_element()
     }
 
@@ -2200,10 +2595,20 @@ impl Render for Shell {
         let full = self.view == View::NowPlaying;
         let side = self.side.filter(|_| !full);
         self.side_w = if vw < 1200.0 { (216.0, 250.0) } else { (270.0, 300.0) };
-        self.page_w = vw - 14.0 * 2.0 - self.side_w.0 - GAP * 2.0 - if side.is_some() { self.side_w.1 } else { 0.0 };
-        self.glass.borrow_mut().show_stage(full);
-        let backdrop = self.glass.borrow().backdrop().image.clone();
-        let floor = self.glass.borrow().floor();
+        BARS.with_borrow_mut(|v| v.clear());
+        let middle = vw - SEAM * 3.0 - self.side_w.0 - if side.is_some() { self.side_w.1 + SEAM } else { 0.0 };
+        self.page_w = middle - PAD * 2.0 - 2.0;
+        let scale = window.scale_factor();
+        let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 42.0);
+        (self.stage, self.room) = if full {
+            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, globe: (0.0, 0.0) })
+        } else {
+            // The globe hovers at the right end of the greeting.
+            let r = (self.page_w * 0.135).clamp(70.0, 98.0);
+            let high = vh - y - SEAM * 2.0 - 82.0;
+            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, globe: (middle - PAD - r * 1.5, r) })
+        };
+        let floor = black();
 
         let body = if full {
             let np = self.now_playing(vw, vh, cx);
@@ -2223,15 +2628,15 @@ impl Render for Shell {
                         .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                         .child(self.window_buttons()),
                 )
-                .child(np)
+                .child(arrive(div().relative().flex_1().min_h_0().flex().flex_col().child(np), "stage-in", 420, 26.))
         } else {
-            let page = self.page(cx);
+            let page = arrive(div().relative().flex_1().min_h_0().flex().flex_col().child(self.page(cx)), ("page", self.visits), 280, 10.);
             let panel = side.map(|s| self.side_panel(s, cx));
             div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
+                .gap(px(SEAM))
                 .child(self.top_bar(cx))
                 .child(
                     div()
@@ -2240,12 +2645,12 @@ impl Render for Shell {
                         .flex()
                         .child(self.sidebar(cx))
                         // The content lies on the background itself; only what floats above it is glass.
-                        .child(div().w(px(self.page_w)).mx(px(GAP)).flex_none().h_full().pt(px(6.)).relative().flex().flex_col().child(page).child(
+                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().rounded(px(16.)).border_1().border_color(ink(0.085)).child(page).child(
                             div().absolute().bottom_0().left_0().w_full().h(px(28.)).bg(linear_gradient(0., linear_color_stop(floor, 0.), linear_color_stop(floor.opacity(0.), 1.))),
                         ))
                         .children(panel),
                 )
-                .child(if self.sp.front { self.sp_capsule(vw > 1180.0, cx) } else { self.capsule(vw > 1180.0, cx) })
+                .child(self.capsule(vw > 1180.0, cx))
         };
 
         div()
@@ -2254,19 +2659,21 @@ impl Render for Shell {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x08080a))
             .font_family("Inter")
             .text_color(ink(TEXT))
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
+                let s = w.viewport_size();
+                if !this.state.still && matches!(this.view, View::Home | View::NowPlaying) {
+                    this.waves.look(e.position.x / s.width * 2.0 - 1.0, e.position.y / s.height * 2.0 - 1.0);
+                }
                 if let Some(d) = this.drag {
                     if e.dragging() { this.drag_to(d, e.position, cx) } else { this.end_drag(cx) }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_drag(cx)))
             .on_drop(cx.listener(|this, p: &ExternalPaths, _, cx| this.add_paths(p.paths(), cx)))
-            .child(img(backdrop).absolute().inset_0().size_full().object_fit(ObjectFit::Fill))
-            .child(div().relative().size_full().p(px(14.)).child(body))
+            .child(div().relative().size_full().p(px(SEAM)).child(body))
             .children(self.toast.clone().map(|(t, _)| {
                 deferred(
                     div().absolute().bottom(px(120.)).left_0().w_full().flex().justify_center().child(
@@ -2277,5 +2684,70 @@ impl Render for Shell {
             }))
             .children(self.menu.clone().map(|m| self.menu_view(m, cx)))
             .children(self.dialog.clone().map(|d| self.dialog_view(d, cx)))
+    }
+}
+
+/// The window: the moving light underneath, the interface kept from the last frame,
+/// and the wave on the progress line. Only what moves is drawn anew.
+pub struct Frame {
+    shell: Entity<Shell>,
+}
+
+impl Frame {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        Self { shell: cx.new(|cx| Shell::new(id, window, cx)) }
+    }
+}
+
+impl Render for Frame {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let picture = |img: Arc<RenderImage>, at: Bounds<Pixels>, within: Bounds<Pixels>| {
+            canvas(|_, _, _| (), move |_, _, window, _| {
+                window.with_content_mask(Some(ContentMask { bounds: within }), |window| window.paint_image(at, at, Corners::default(), img, 0, false).ok());
+            })
+            .absolute()
+            .inset_0()
+            .size_full()
+        };
+        let (hills, line, time) = self.shell.update(cx, |s, _| {
+            s.seen = true;
+            for old in s.spent.drain(..) {
+                window.drop_image(old).ok();
+            }
+            let full = s.view == View::NowPlaying;
+            let hills = s.waves.frame().filter(|_| full || s.view == View::Home).map(|(img, mut at)| {
+                at.origin += s.stage.origin;
+                if !full {
+                    at.origin.y += s.home_scroll.offset().y;
+                }
+                picture(img, at, s.stage)
+            });
+            let track = s.tracks_bounds.borrow().get(if full { &Drag::BigSeek } else { &Drag::Seek }).copied();
+            let line = s.waves.line().zip(track).filter(|_| s.dialog.is_none()).map(|(img, b)| {
+                let tall = px(if full { SURF_BIG } else { SURF });
+                let at = Bounds::new(point(b.left(), b.center().y - tall / 2.0), size(b.size.width, tall));
+                picture(img, at, at)
+            });
+            (hills, line, s.waves.clock())
+        });
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(black())
+            .children(hills)
+            .child(self.shell.clone().cached(StyleRefinement::default().absolute().inset_0().size_full()))
+            .children(line)
+            .child(
+                canvas(|_, _, _| (), move |_, _, window, _| {
+                    for (b, mask, color) in BARS.with_borrow(|v| v.clone()) {
+                        window.with_content_mask(Some(mask), |window| paint_bars(b, color, Some(time), window));
+                    }
+                })
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
     }
 }

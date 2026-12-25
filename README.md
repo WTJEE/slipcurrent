@@ -2,8 +2,8 @@
 
 A native music player for Windows, written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
 
-![An album page with the queue on the right](docs/album.png)
-![The full player with synced lyrics](docs/player.png)
+![Home, with the library on the left and the queue on the right](docs/home.png)
+![The full player](docs/player.png)
 
 ## Where the music comes from
 
@@ -17,14 +17,18 @@ Audius only has MP3, so it's hidden until you turn it on in Settings.
 
 ### Connecting Spotify
 
-You need Spotify Premium. Spotify gives each app access for only a few people, so everyone brings their own Client ID.
+You need Spotify Premium. Spotify lets each app serve only a few people, so everyone brings their own Client ID.
 
-1. Create an app in the [Spotify dashboard](https://developer.spotify.com/dashboard), choose **Web API** and add the redirect URI `http://127.0.0.1:8898/callback`.
-2. Open **Spotify** in Slipcurrent, paste the **Client ID** and sign in. The Client Secret is never needed.
+1. Open **Spotify** in Slipcurrent and press the button that opens the [Spotify dashboard](https://developer.spotify.com/dashboard). Create an app there, choose **Web API** and paste the redirect URI, which Slipcurrent has already copied for you (`http://127.0.0.1:8898/callback`).
+2. Copy the **Client ID**, come back and press **Paste and connect**. The Client Secret is never needed.
 3. Get your [Soloist key](https://developer.spotify.com/dashboard/soloist) and paste it on the same page. Slipcurrent then downloads Soloist (about 10 MB) straight from Spotify.
 4. Once only: open any Spotify app on the same network and pick **Slipcurrent** from its list of devices.
 
 Soloist sends sound to your sound card itself, with exclusive mode if you have it on. The equalizer and other effects apply only to music from other sources. The player bar shows the quality Spotify reports; lossless has to be included in your plan.
+
+On the **Sound** page you choose the most Spotify may send (Lossless, Very high, High or Normal) and whether it levels the volume between songs.
+
+To share a build with friends, set `SLIPCURRENT_SPOTIFY_ID` to your Client ID while building. They then only press **Connect Spotify**, after you have added them under User Management in the dashboard. A Client ID is public; never build in a Client Secret.
 
 **Disconnect** removes the sign-in, the key and Soloist from your computer.
 
@@ -34,12 +38,15 @@ Soloist sends sound to your sound card itself, with exclusive mode if you have i
 - **Bit-perfect output** when the device accepts the file's format, volume is at 100% and effects are off. The player bar tells you whether you're getting it, and the Sound page shows every step on the way out.
 - **Gapless playback** between songs.
 - **Equalizer, headphone crossfeed, ReplayGain and resampling**, all processed in 64-bit.
+- **Quick tuning** with five sliders (bass, vocals, treble, width, loudness) and ready mixes, for everything except Spotify, which doesn't allow it.
 
 No player can improve on a lossless file. What it can do is leave it untouched, and play hi-res recordings at their full rate if you have them.
 
 ## Everyday things
 
 Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type.
+
+Behind it all, waves and a globe made of thousands of points move in the colours of the song. They rest when the music does, and you can turn them off in Settings.
 
 | Key | Action |
 | --- | --- |

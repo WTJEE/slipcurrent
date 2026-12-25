@@ -134,8 +134,14 @@ pub struct State {
     pub spotify_id: String,
     /// Spotify's background player has been set up.
     pub spotify_player: bool,
+    /// Position in `soloist::QUALITY`; the first is lossless.
+    pub spotify_quality: usize,
+    /// Position in `soloist::LOUDNESS`; the first is off.
+    pub spotify_loudness: usize,
     /// Show Audius, which only has MP3.
     pub show_mp3: bool,
+    /// No moving background.
+    pub still: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub queue: Vec<Track>,

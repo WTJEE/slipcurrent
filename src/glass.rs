@@ -1,11 +1,11 @@
-//! Liquid glass.
+//! Liquid glass, and the colours of the song.
 //!
-//! GPUI has no backdrop filter, so the material is computed here. The window
-//! background is made from the album art: nearly black in the library, filling
-//! the window on the playback screen. Each panel renders what a slab of glass at
-//! its exact position would show: a frosted body and a bevelled edge that bends
-//! the picture behind it.
+//! GPUI has no backdrop filter, so the material is computed here. Menus and
+//! dialogs render what a slab of glass at their exact position would show of a
+//! nearly black room lit by the song: a frosted body and a bevelled edge that
+//! bends the picture behind it.
 
+use crate::ui::waves::{Tones, tones};
 use gpui::*;
 use image::{Frame, RgbaImage};
 use rayon::prelude::*;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 const W: usize = 960;
 const H: usize = 600;
 
-type Rgb = [f32; 3];
+pub type Rgb = [f32; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
@@ -25,17 +25,25 @@ pub struct Palette {
     pub b: Rgb,
     /// Light version of the main hue, for progress and the current track.
     pub accent: Rgb,
+    /// For the living background.
+    pub tones: Tones,
 }
 
 impl Default for Palette {
     fn default() -> Self {
-        Self { a: [0.13, 0.17, 0.27], b: [0.12, 0.15, 0.24], accent: [0.42, 0.70, 1.0] }
+        Self { a: [0.13, 0.17, 0.27], b: [0.12, 0.15, 0.24], accent: [0.42, 0.70, 1.0], tones: tones(0.575, 0.50, 0.85) }
     }
 }
 
-fn hsl(h: f32, s: f32, l: f32) -> Rgb {
+pub fn hsl(h: f32, s: f32, l: f32) -> Rgb {
     let c: Rgba = Hsla { h: h.rem_euclid(1.0), s, l, a: 1.0 }.into();
     [c.r, c.g, c.b]
+}
+
+/// The second hue, at most a small turn away from the first, so that the two blend cleanly.
+fn near(a: f32, b: f32) -> f32 {
+    let d = (b - a + 0.5).rem_euclid(1.0) - 0.5;
+    a + d.clamp(-0.10, 0.10)
 }
 
 impl Palette {
@@ -53,7 +61,7 @@ impl Palette {
         }
         if total / ((img.width() * img.height()) as f32) < 0.04 {
             // Black-and-white art gets silver light.
-            return Some(Self { a: [0.2, 0.21, 0.24], b: [0.18, 0.19, 0.22], accent: [0.90, 0.91, 0.94] });
+            return Some(Self { a: [0.2, 0.21, 0.24], b: [0.18, 0.19, 0.22], accent: [0.90, 0.91, 0.94], tones: tones(0.6, 0.6, 0.06) });
         }
         let best = |skip: Option<usize>| {
             (0..24usize)
@@ -65,79 +73,54 @@ impl Palette {
         let second = best(Some(first));
         let h1 = (first as f32 + 0.5) / 24.0;
         let h2 = if bins[second] > bins[first] * 0.12 { (second as f32 + 0.5) / 24.0 } else { h1 + 0.09 };
-        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.62, 0.74) })
+        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.62, 0.74), tones: tones(h1, near(h1, h2), 0.72) })
     }
 
     /// Colours for a track without artwork, matching the tile drawn in its place.
     pub fn from_hue(h: f32) -> Self {
-        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.62, 0.76) }
+        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.62, 0.76), tones: tones(h, h + 0.08, 0.72) }
     }
 }
 
 pub struct Backdrop {
     sharp: Vec<Rgb>,
     soft: Vec<Rgb>,
-    pub image: Arc<RenderImage>,
 }
 
 impl Backdrop {
     /// Quiet and dark, for the library.
     pub fn library(art: &[Rgb]) -> Self {
-        const TOP: Rgb = [0.040, 0.042, 0.048];
-        const LOW: Rgb = [0.031, 0.032, 0.036];
+        const TOP: Rgb = [0.030, 0.030, 0.034];
+        const LOW: Rgb = [0.012, 0.012, 0.014];
         let mut px = blur(art, 60);
         let gain = 0.17 / luma(&px).max(0.17);
         shade(&mut px, |c, u, v| {
             let k = smooth(u * 0.35 + v * 0.75);
-            let light = gain * (0.20 - 0.17 * k);
+            let light = gain * (0.16 - 0.12 * k);
             std::array::from_fn(|i| TOP[i] + (LOW[i] - TOP[i]) * k + c[i] * light)
-        });
-        Self::from_pixels(px)
-    }
-
-    /// The artwork across the whole window, for the playback screen.
-    pub fn stage(art: &[Rgb]) -> Self {
-        let mut px = blur(art, 70);
-        let gain = (0.17 / luma(&px).max(0.05)).min(1.0);
-        shade(&mut px, |c, u, v| {
-            // White text sits at the lower left.
-            let dark = 1.0 - 0.45 * smooth((v - 0.2) / 0.8) * (1.0 - 0.35 * u);
-            let grey = (c[0] + c[1] + c[2]) / 3.0;
-            // Bright patches are pulled down harder than the rest.
-            c.map(|x| {
-                let x = (grey + (x - grey) * 1.15).max(0.0) * gain;
-                x / (1.0 + 0.9 * x) * dark
-            })
         });
         Self::from_pixels(px)
     }
 
     fn from_pixels(sharp: Vec<Rgb>) -> Self {
         let soft = blur(&sharp, 26);
-        let mut bgra = vec![0u8; W * H * 4];
-        bgra.par_chunks_mut(4).zip(&sharp).enumerate().for_each(|(i, (o, c))| put(o, *c, 1.0, i % W, i / W));
-        Self { sharp, soft, image: to_image(W as u32, H as u32, bgra) }
+        Self { sharp, soft }
     }
 }
 
-/// Everything the window needs to take on the look of one track.
+/// The look of one track.
 pub struct Scene {
-    library: Arc<Backdrop>,
-    stage: Arc<Backdrop>,
-    accent: Rgb,
+    room: Backdrop,
+    pub palette: Palette,
 }
 
 impl Scene {
+    /// Takes the colours of the cover, none of its pixels. `name` stands in when there is no cover.
     pub fn new(cover: Option<&str>, name: &str) -> Self {
-        let from_art = cover.and_then(|c| {
-            let img = image::open(c).ok()?.resize_to_fill(W as u32, H as u32, image::imageops::FilterType::Triangle).to_rgb8();
-            Some((Palette::from_cover(c)?, img.pixels().map(|p| p.0.map(|v| v as f32 / 255.0)).collect::<Vec<Rgb>>()))
+        let palette = cover.and_then(Palette::from_cover).unwrap_or_else(|| {
+            if name.is_empty() { Palette::default() } else { Palette::from_hue(md5::compute(name).0[0] as f32 / 255.0) }
         });
-        let (p, art) = from_art.unwrap_or_else(|| {
-            let p = if name.is_empty() { Palette::default() } else { Palette::from_hue(md5::compute(name).0[0] as f32 / 255.0) };
-            (p, currents(&p))
-        });
-        Self { library: Arc::new(Backdrop::library(&art)), stage: Arc::new(Backdrop::stage(&art)), accent: p.accent }
+        Self { room: Backdrop::library(&currents(&palette)), palette }
     }
 }
 
@@ -153,7 +136,7 @@ fn shade(px: &mut [Rgb], f: impl Fn(Rgb, f32, f32) -> Rgb + Sync) {
     });
 }
 
-fn to_image(w: u32, h: u32, bgra: Vec<u8>) -> Arc<RenderImage> {
+pub fn to_image(w: u32, h: u32, bgra: Vec<u8>) -> Arc<RenderImage> {
     let buf = RgbaImage::from_raw(w, h, bgra).expect("buffer size");
     Arc::new(RenderImage::new(vec![Frame::new(buf)]))
 }
@@ -319,7 +302,6 @@ type Key = ([i32; 4], [i32; 2], u32, usize);
 
 pub struct Glass {
     scene: Arc<Scene>,
-    on_stage: bool,
     generation: u32,
     panels: HashMap<&'static str, (Key, Arc<RenderImage>)>,
 }
@@ -328,7 +310,7 @@ pub type GlassRef = Rc<RefCell<Glass>>;
 
 impl Glass {
     pub fn new(scene: Scene) -> Self {
-        Self { scene: Arc::new(scene), on_stage: false, generation: 0, panels: HashMap::new() }
+        Self { scene: Arc::new(scene), generation: 0, panels: HashMap::new() }
     }
 
     pub fn set_scene(&mut self, s: Arc<Scene>) {
@@ -336,26 +318,8 @@ impl Glass {
         self.scene = s;
     }
 
-    /// Chooses between the library and the playback screen.
-    pub fn show_stage(&mut self, on: bool) {
-        if self.on_stage != on {
-            self.on_stage = on;
-            self.generation += 1;
-        }
-    }
-
-    pub fn backdrop(&self) -> Arc<Backdrop> {
-        if self.on_stage { self.scene.stage.clone() } else { self.scene.library.clone() }
-    }
-
-    /// Colour of the background just above the player, for fading content out.
-    pub fn floor(&self) -> Hsla {
-        let [r, g, b] = sample(&self.scene.library.soft, 0.5, 0.86);
-        Rgba { r, g, b, a: 1.0 }.into()
-    }
-
     pub fn accent(&self) -> Hsla {
-        let [r, g, b] = self.scene.accent;
+        let [r, g, b] = self.scene.palette.accent;
         Rgba { r, g, b, a: 1.0 }.into()
     }
 }
@@ -375,10 +339,10 @@ pub fn slab(glass: &GlassRef, id: &'static str, s: Slab) -> impl IntoElement {
                 return;
             }
             let mut g = glass.borrow_mut();
-            let b = g.backdrop();
+            let scene = g.scene.clone();
             let key: Key = (rect, win, g.generation, (scale * 100.0) as usize);
             if g.panels.get(id).is_none_or(|p| p.0 != key) {
-                let px = render(&b, rect, [win[0] as f32, win[1] as f32], s, scale);
+                let px = render(&scene.room, rect, [win[0] as f32, win[1] as f32], s, scale);
                 let img = to_image(rect[2] as u32, rect[3] as u32, px);
                 if let Some((_, old)) = g.panels.insert(id, (key, img)) {
                     window.drop_image(old).ok();
@@ -404,7 +368,7 @@ mod tests {
     #[test]
     fn panels_have_cut_corners_and_stay_dark_under_white_art() {
         let art = vec![[1.0f32; 3]; W * H];
-        for (b, slab) in [(Backdrop::library(&art), MENU), (Backdrop::stage(&art), MENU)] {
+        for (b, slab) in [(Backdrop::library(&art), MENU)] {
             let px = render(&b, [40, 40, 1400, 900], [1920.0, 1080.0], slab, 1.0);
             assert_eq!(px[3], 0, "corner must be cut");
             let mid = &px[(450 * 1400 + 700) * 4..][..4];

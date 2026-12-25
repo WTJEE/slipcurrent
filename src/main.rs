@@ -40,7 +40,7 @@ fn main() {
             app_id: Some("Slipcurrent".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| ui::Shell::new(window, cx))).detach_and_log_err(cx);
+        cx.open_window(options, |window, cx| cx.new(|cx| ui::Frame::new(window, cx))).detach_and_log_err(cx);
         cx.activate(true);
     });
 }

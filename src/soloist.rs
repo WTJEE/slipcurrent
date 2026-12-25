@@ -3,6 +3,7 @@
 //! process and talks to it over its local WebSocket. The sound goes from Soloist
 //! straight to the sound card; Slipcurrent never sees it.
 
+use crate::model::Repeat;
 use crate::paths;
 use crate::spotify::{COVER, MOCK, Song};
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
@@ -47,11 +48,13 @@ pub struct Now {
     pub lossless: bool,
     /// What Spotify reports to be delivering, such as "Lossless 24-bit".
     pub quality: String,
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 impl Default for Now {
     fn default() -> Self {
-        Self { song: None, playing: false, position: 0.0, active: false, can_next: true, can_prev: true, can_seek: true, lossless: false, quality: String::new() }
+        Self { song: None, playing: false, position: 0.0, active: false, can_next: true, can_prev: true, can_seek: true, lossless: false, quality: String::new(), shuffle: false, repeat: Repeat::Off }
     }
 }
 
@@ -70,6 +73,8 @@ pub enum Cmd {
     Previous,
     Seek(f64),
     Volume(f64),
+    Shuffle(bool),
+    Repeat(Repeat),
     /// Stop and let go of the sound card.
     Release,
 }
@@ -79,7 +84,16 @@ pub struct Setup {
     pub device: Option<String>,
     pub exclusive: bool,
     pub volume: f64,
+    /// Index into `QUALITY`.
+    pub quality: usize,
+    /// Index into `LOUDNESS`.
+    pub loudness: usize,
 }
+
+/// Best first. The numbers are what Spotify's own settings file uses.
+pub const QUALITY: [(&str, u8); 4] = [("Lossless", 5), ("Very high", 4), ("High", 3), ("Normal", 2)];
+/// Evening out how loud songs are, done by Spotify's player.
+pub const LOUDNESS: [(&str, &str); 4] = [("Off", "off"), ("Quiet", "quiet"), ("Normal", "normal"), ("Loud", "loud")];
 
 /// Name shown in Spotify's list of devices.
 pub fn device_name() -> String {
@@ -178,23 +192,23 @@ fn save_key(key: &str) -> Result<(), String> {
     }
 }
 
-/// Spotify's client settings, with lossless asked for. Other lines stay as they are.
-fn with_quality(old: &str) -> String {
+/// Spotify's client settings, with this quality asked for. Other lines stay as they are.
+fn with_quality(old: &str, level: u8) -> String {
     const KEYS: [&str; 2] = ["audio.play_bitrate_enumeration", "audio.play_bitrate_non_metered_enumeration"];
     let mut out: String = old.lines().filter(|l| !KEYS.iter().any(|k| l.split('=').next() == Some(k))).map(|l| format!("{l}\n")).collect();
     for k in KEYS {
-        out += &format!("{k}=5\n");
+        out += &format!("{k}={level}\n");
     }
     out
 }
 
-fn ask_for_lossless() {
+fn ask_for(level: u8) {
     let root = data_dir().join("settings");
     let users = std::fs::read_dir(root.join("Users")).into_iter().flatten().flatten().map(|u| u.path());
     for dir in users.chain([root.clone()]) {
         let file = dir.join("prefs");
         let old = std::fs::read_to_string(&file).unwrap_or_default();
-        let new = with_quality(&old);
+        let new = with_quality(&old, level);
         if new != old {
             std::fs::create_dir_all(&dir).ok();
             std::fs::write(file, new).ok();
@@ -224,9 +238,9 @@ fn launch(s: &Setup) -> Result<Child, String> {
     for f in ["ws.port", "ws.addr"] {
         std::fs::remove_file(data_dir().join(f)).ok();
     }
-    ask_for_lossless();
+    ask_for(QUALITY[s.quality.min(QUALITY.len() - 1)].1);
     let mut c = command();
-    c.args(["--device-name", &device_name(), "--integrator-name", "slipcurrent", "--ws", "127.0.0.1:0", "--volume-normalization", "off", "--cache-size", "2048"]);
+    c.args(["--device-name", &device_name(), "--integrator-name", "slipcurrent", "--ws", "127.0.0.1:0", "--volume-normalization", LOUDNESS[s.loudness.min(LOUDNESS.len() - 1)].1, "--cache-size", "2048"]);
     c.args(["--initial-volume", &percent(s.volume).to_string()]);
     c.arg("--data-dir").arg(data_dir()).arg("--cache-dir").arg(paths::cache("spotify-player"));
     if s.exclusive {
@@ -384,6 +398,13 @@ fn frames(c: &Cmd) -> Vec<Value> {
         Cmd::Previous => vec![cmd("skip_prev")],
         Cmd::Release => vec![cmd("pause"), cmd("deactivate")],
         Cmd::Seek(s) => vec![json!({ "type": "command", "command": "seek", "position_ms": (s.max(0.0) * 1000.0) as u64 })],
+        Cmd::Shuffle(on) => vec![json!({ "type": "command", "command": "set_shuffle", "enabled": on })],
+        Cmd::Repeat(r) => {
+            let set = |name: &str, on: bool| json!({ "type": "command", "command": name, "enabled": on });
+            let (one, all) = (set("set_repeat_track", *r == Repeat::One), set("set_repeat_context", *r == Repeat::All));
+            // The one to turn off goes first.
+            if *r == Repeat::One { vec![all, one] } else { vec![one, all] }
+        }
         Cmd::Volume(v) => vec![json!({ "type": "command", "command": "set_volume", "volume": percent(*v) })],
     }
 }
@@ -413,6 +434,18 @@ impl State {
         }
     }
 
+    fn options(&mut self, o: &Value) {
+        if let Some(on) = o["shuffle"].as_bool() {
+            self.now.shuffle = on;
+        }
+        match o["repeat"].as_str() {
+            Some("track") => self.now.repeat = Repeat::One,
+            Some("context") => self.now.repeat = Repeat::All,
+            Some("off") => self.now.repeat = Repeat::Off,
+            _ => {}
+        }
+    }
+
     fn take(&mut self, v: &Value, unix: f64) -> Vec<Event> {
         match v["type"].as_str().unwrap_or_default() {
             "auth_state" => {
@@ -429,6 +462,7 @@ impl State {
                 self.position(&v["position"], unix);
                 self.now.active = v["is_active"].as_bool().unwrap_or(self.now.active);
                 (self.now.quality, self.now.lossless) = quality(&v["audio_quality"]);
+                self.options(&v["options"]);
                 if let Some(a) = v["available_actions"].as_object() {
                     self.now.can_next = a.contains_key("skip_next");
                     self.now.can_prev = a.contains_key("skip_prev");
@@ -439,6 +473,7 @@ impl State {
                 self.now.song = song(&v["item"]);
                 self.now.position = 0.0;
             }
+            "options_changed" => self.options(&v["options"]),
             "playback_changed" => self.status(&v["status"]),
             "position_sync" => self.position(&v["position"], unix),
             "device_changed" => self.now.active = v["is_active"].as_bool() == Some(true),
@@ -519,6 +554,17 @@ mod tests {
     }
 
     #[test]
+    fn shuffle_and_repeat_go_both_ways() {
+        let mut s = State::default();
+        let Some(Event::Now(n)) = s.take(&json!({"type":"options_changed","options":{"shuffle":true,"repeat":"track"}}), 0.0).pop() else { panic!() };
+        assert_eq!((n.shuffle, n.repeat), (true, Repeat::One));
+        let names = |r| frames(&Cmd::Repeat(r)).iter().map(|f| format!("{} {}", f["command"].as_str().unwrap(), f["enabled"])).collect::<Vec<_>>();
+        assert_eq!(names(Repeat::One), ["set_repeat_context false", "set_repeat_track true"]);
+        assert_eq!(names(Repeat::All), ["set_repeat_track false", "set_repeat_context true"]);
+        assert_eq!(names(Repeat::Off), ["set_repeat_track false", "set_repeat_context false"]);
+    }
+
+    #[test]
     fn small_messages_update_the_same_picture() {
         let mut s = State::default();
         s.take(&json!({"type":"track_changed","item":item()}), 0.0);
@@ -545,10 +591,11 @@ mod tests {
     }
 
     #[test]
-    fn lossless_setting_keeps_the_other_lines() {
-        let new = with_quality("app.locale=\"en\"\naudio.play_bitrate_enumeration=2\n");
+    fn quality_setting_keeps_the_other_lines() {
+        let new = with_quality("app.locale=\"en\"\naudio.play_bitrate_enumeration=2\n", 5);
         assert_eq!(new, "app.locale=\"en\"\naudio.play_bitrate_enumeration=5\naudio.play_bitrate_non_metered_enumeration=5\n");
-        assert_eq!(with_quality(&new), new);
+        assert_eq!(with_quality(&new, 5), new);
+        assert!(with_quality(&new, 3).ends_with("audio.play_bitrate_enumeration=3\naudio.play_bitrate_non_metered_enumeration=3\n"));
     }
 
     #[test]

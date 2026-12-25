@@ -4,6 +4,9 @@ pub mod icons;
 mod input;
 mod views;
 mod viz;
+pub mod waves;
+
+pub use views::Frame;
 
 use crate::audio::decode::waveform;
 use crate::audio::output::{DeviceInfo, devices};
@@ -52,6 +55,7 @@ enum Drag {
     BigSeek,
     Volume,
     Eq(usize),
+    Tone(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,6 +139,10 @@ enum Fetch<T> {
     Failed(String),
 }
 
+/// Height of the wave on the progress line, in the bar and in the full player.
+const SURF: f32 = 50.0;
+const SURF_BIG: f32 = 72.0;
+
 pub struct Shell {
     focus: FocusHandle,
     glass: GlassRef,
@@ -170,6 +178,20 @@ pub struct Shell {
     lyrics: Option<Lyrics>,
     bands: Vec<f32>,
     tint: String,
+    waves: waves::Waves,
+    /// Pictures of the background that are no longer needed.
+    spent: Vec<Arc<RenderImage>>,
+    /// The window as it was last drawn, and whether it was drawn since the last tick.
+    room: waves::Room,
+    /// Where the background lies in the window.
+    stage: Bounds<Pixels>,
+    seen: bool,
+    home_scroll: ScrollHandle,
+    /// The view around this one, which draws what moves.
+    frame: EntityId,
+    stepped: Instant,
+    /// Counts page changes, each of which is animated.
+    visits: usize,
 
     side: Option<Side>,
     /// What the playback screen shows next to the artwork.
@@ -231,7 +253,7 @@ fn remote_cover(c: &str) -> bool {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(frame: EntityId, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut state: State = paths::load_json("state.json");
         if let Some(s) = &mut state.server {
             sources::load_password(s);
@@ -352,6 +374,15 @@ impl Shell {
             lyrics: None,
             bands: vec![],
             tint: String::new(),
+            waves: waves::Waves::new(crate::glass::Palette::default().tones),
+            spent: vec![],
+            room: waves::Room::default(),
+            stage: Bounds::default(),
+            seen: false,
+            home_scroll: ScrollHandle::new(),
+            frame,
+            stepped: Instant::now(),
+            visits: 0,
             side: Some(Side::Queue),
             stage_lyrics: false,
             menu: None,
@@ -493,7 +524,7 @@ impl Shell {
             self.update_media();
             changed = true;
         }
-        if self.view == View::NowPlaying {
+        if self.seen && !self.state.still && !self.sp.front {
             let playing = self.status.playing && !self.status.buffering;
             let rate = self.status.path.as_ref().map_or(48_000, |p| p.rate) as f32;
             let target = if playing { {
@@ -503,19 +534,57 @@ impl Shell {
                 viz::spectrum(&scope, rate, 40)
             } } else { vec![0.0; 40] };
             self.bands.resize(40, 0.0);
-            let mut moving = false;
             for (b, t) in self.bands.iter_mut().zip(target) {
                 let k = if t > *b { 0.45 } else { 0.12 };
-                moving |= (t - *b).abs() > 0.002;
                 *b += (t - *b) * k;
             }
-            changed |= moving;
+        }
+        if self.move_waves() {
+            // The interface itself stays as it is.
+            App::notify(cx, self.frame);
         }
         let progress = (self.status.playing || self.sp.front && self.sp_playing()) && self.ticks.is_multiple_of(6);
         let downloading = self.ticks.is_multiple_of(8) && self.downloads.active() > 0;
         if changed || progress || downloading {
             cx.notify();
         }
+    }
+
+    /// Moves the background on, if it is in sight and has a reason to move.
+    fn move_waves(&mut self) -> bool {
+        if !std::mem::take(&mut self.seen) {
+            // Nothing is drawn while the window is minimized.
+            return self.ticks.is_multiple_of(15);
+        }
+        let place = match self.view {
+            View::NowPlaying => waves::Place::Stage,
+            View::Home if f32::from(self.home_scroll.offset().y) > -340.0 => waves::Place::Hero,
+            _ => waves::Place::Quiet,
+        };
+        let playing = !self.state.still && if self.sp.front { self.sp_playing() } else { self.status.playing && !self.status.buffering };
+        // Spotify's sound is neither heard nor measured here; its waves follow the clock alone.
+        let known = !self.sp.front && !self.bands.is_empty();
+        let beat = known.then(|| self.bands.iter().take(8).sum::<f32>() / 8.0);
+        let dt = self.stepped.elapsed().as_secs_f32().min(0.1);
+        self.stepped = Instant::now();
+        let mut moved = self.waves.advance(dt, place, self.room, playing, beat, &mut self.spent);
+        if self.waves.swell > 0.0 || self.waves.line().is_some() {
+            let big = self.view == View::NowPlaying;
+            let track = self.tracks_bounds.borrow().get(if big { &Drag::BigSeek } else { &Drag::Seek }).copied();
+            if let Some(b) = track {
+                let bands = if known { self.bands.clone() } else { vec![] };
+                // The waveform belongs to Slipcurrent's own song.
+                let shape = self.wave.clone().filter(|_| known);
+                let h = if big { SURF_BIG } else { SURF };
+                self.waves.draw_line(b.size.width.into(), h, self.room.scale, self.progress(), &bands, shape.as_ref().map(|s| &s[..]), &mut self.spent);
+                moved = true;
+            }
+        }
+        if !moved {
+            // Without a new picture the next tick has to look again by itself.
+            self.seen = true;
+        }
+        moved
     }
 
     fn on_engine(&mut self, e: Event, cx: &mut Context<Self>) {
@@ -627,13 +696,16 @@ impl Shell {
             }
             Msg::Scene(key, b) => {
                 if key == self.tint {
+                    self.waves.colour(b.palette.tones);
                     self.glass.borrow_mut().set_scene(b);
                 }
             }
             Msg::Cover(key, path) => {
                 let mine = self.current.as_ref().is_some_and(|t| t.cover.as_deref() == Some(&key));
                 self.covers.insert(key, path);
-                if mine {
+                if self.sp.front {
+                    self.sp_visuals();
+                } else if mine {
                     self.track_visuals();
                     self.update_media();
                 }
@@ -806,9 +878,11 @@ impl Shell {
 
     fn entered(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
+        self.visits += 1;
         match self.view.clone() {
             View::Remote(a) => self.open_remote(a),
             View::Sound => self.load_devices(),
+            View::Home => self.sp_home(),
             View::Search => self.run_search(cx),
             View::Spotify => self.sp_home(),
             View::SpotifyList(l) => self.sp_open(&l),
@@ -1219,6 +1293,9 @@ impl Shell {
     }
 
     fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        if self.sp.front {
+            return self.sp_shuffle();
+        }
         self.state.shuffle = !self.state.shuffle;
         let pos = self.state.queue_pos;
         if self.state.shuffle {
@@ -1240,6 +1317,9 @@ impl Shell {
     }
 
     fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        if self.sp.front {
+            return self.sp_repeat();
+        }
         self.state.repeat = match self.state.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
@@ -1453,6 +1533,17 @@ impl Shell {
                 self.state.dsp.eq_on = true;
                 self.push_dsp();
             }
+            Drag::Tone(i) => {
+                let d = &mut self.state.dsp;
+                let up = 1.0 - y as f64;
+                match i {
+                    // The middle is easy to hit.
+                    0..3 => d.tone[i] = Some(((up * 2.0 - 1.0) * 8.0 * 2.0).round() / 2.0).filter(|v| v.abs() > 0.5).unwrap_or(0.0),
+                    3 => d.width = (up * 20.0).round() / 20.0,
+                    _ => d.boost = (up * 20.0).round() / 20.0,
+                }
+                self.push_dsp();
+            }
         }
         cx.notify();
     }
@@ -1544,7 +1635,6 @@ fn shuffle<T>(v: &mut [T]) {
     }
 }
 
-/// Polish plural of "utwór".
 pub fn songs(n: usize) -> String {
     format!("{n} {}", if n == 1 { "song" } else { "songs" })
 }

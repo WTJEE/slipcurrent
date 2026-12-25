@@ -16,17 +16,47 @@ pub struct DspSettings {
     pub eq: [f64; 10],
     pub replay_gain: bool,
     pub crossfeed: bool,
+    /// Bass, vocals and treble in dB, on top of the equalizer.
+    pub tone: [f64; 3],
+    /// Stereo width, 0 (as recorded) to 1.
+    pub width: f64,
+    /// Extra loudness, 0 to 1. A limiter keeps the peaks in place.
+    pub boost: f64,
 }
+
+/// How strongly each tone control moves each equalizer band.
+const TONE: [[f64; 10]; 3] = [
+    [1.0, 1.0, 0.8, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.15, 0.5, 0.9, 1.0, 0.6, 0.1, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.15, 0.6, 1.0, 1.0],
+];
+/// What the loudness control adds at most.
+const BOOST_DB: f64 = 9.0;
 
 impl Default for DspSettings {
     fn default() -> Self {
-        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false }
+        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false, tone: [0.0; 3], width: 0.0, boost: 0.0 }
     }
 }
 
 impl DspSettings {
+    /// Equalizer and tone controls together, in dB per band.
+    pub fn curve(&self) -> [f64; 10] {
+        std::array::from_fn(|i| (if self.eq_on { self.eq[i] } else { 0.0 }) + (0..3).map(|t| TONE[t][i] * self.tone[t]).sum::<f64>())
+    }
+
     pub fn eq_active(&self) -> bool {
-        self.eq_on && self.eq.iter().any(|g| g.abs() > 0.01)
+        self.curve().iter().any(|g| g.abs() > 0.01)
+    }
+
+    /// Anything but the volume that changes the sound.
+    pub fn colours(&self) -> bool {
+        self.eq_active() || self.crossfeed || self.replay_gain || self.width > 0.0 || self.boost > 0.0
+    }
+
+    /// Every effect off; the volume stays.
+    pub fn pure(&self) -> Self {
+        Self { volume: self.volume, ..Default::default() }
     }
 
     /// Slider position to linear gain. Cubic taper; the top of the slider is exactly 1.
@@ -96,6 +126,8 @@ pub struct Chain {
     crossfeed: Crossfeed,
     track_gain: f64,
     gain: f64,
+    /// Peak level the limiter sees, falling slowly.
+    level: f64,
     /// Transport fade, 0..1. Prevents clicks on pause, seek and stop.
     fade: f64,
     pub fade_target: f64,
@@ -111,6 +143,7 @@ impl Chain {
             crossfeed: Crossfeed::default(),
             track_gain: 1.0,
             gain: 1.0,
+            level: 0.0,
             fade: 0.0,
             fade_target: 1.0,
         };
@@ -120,12 +153,13 @@ impl Chain {
     }
 
     pub fn configure(&mut self, s: DspSettings) {
-        if s.eq != self.settings.eq || s.eq_on != self.settings.eq_on {
+        let curve = s.curve();
+        if curve != self.settings.curve() {
             let old = std::mem::take(&mut self.bands);
             if s.eq_active() {
                 self.bands = EQ_FREQS
                     .iter()
-                    .zip(s.eq)
+                    .zip(curve)
                     .filter(|(f, _)| **f < self.rate * 0.45)
                     .map(|(f, g)| Biquad::peaking(self.rate, *f, g))
                     .collect();
@@ -160,12 +194,22 @@ impl Chain {
 
     fn target_gain(&self) -> f64 {
         let rg = if self.settings.replay_gain { self.track_gain } else { 1.0 };
-        self.settings.volume_gain() * rg * self.preamp
+        self.settings.volume_gain() * rg * self.preamp * self.boost() / self.side()
+    }
+
+    fn boost(&self) -> f64 {
+        if self.settings.boost > 0.0 { 10f64.powf(self.settings.boost * BOOST_DB / 20.0) } else { 1.0 }
+    }
+
+    /// Factor for what differs between left and right. The same factor is taken
+    /// off the overall level, because that is the most a channel can grow by.
+    fn side(&self) -> f64 {
+        1.0 + 0.7 * self.settings.width.clamp(0.0, 1.0)
     }
 
     /// True when `process` leaves samples untouched.
     pub fn is_neutral(&self) -> bool {
-        self.bands.is_empty() && !self.settings.crossfeed && self.target_gain() == 1.0
+        self.bands.is_empty() && !self.settings.crossfeed && self.settings.width <= 0.0 && self.settings.boost <= 0.0 && self.target_gain() == 1.0
     }
 
     pub fn faded_out(&self) -> bool {
@@ -187,6 +231,11 @@ impl Chain {
         let smooth = 1.0 - (-1.0 / (self.rate * 0.01)).exp();
         // First-order low-pass at 700 Hz, cross level about -9 dB below direct.
         let lp = 1.0 - (-2.0 * PI * 700.0 / self.rate).exp();
+        let side = self.side();
+        // What the signal is multiplied by before the volume, and so what the limiter has to catch.
+        let volume = self.settings.volume_gain();
+        let drive = if self.settings.boost > 0.0 && volume > 0.0 { target / volume } else { 0.0 };
+        let release = (-1.0 / (self.rate * 0.18)).exp();
         for f in buf.chunks_exact_mut(2) {
             for b in &mut self.bands {
                 f[0] = b.run(0, f[0]);
@@ -198,6 +247,17 @@ impl Chain {
                 let (l, r) = (f[0], f[1]);
                 f[0] = (l + 0.35 * self.crossfeed.lp[1]) / 1.35;
                 f[1] = (r + 0.35 * self.crossfeed.lp[0]) / 1.35;
+            }
+            if side != 1.0 {
+                let (m, s) = ((f[0] + f[1]) * 0.5, (f[0] - f[1]) * 0.5 * side);
+                (f[0], f[1]) = (m + s, m - s);
+            }
+            if drive > 0.0 {
+                self.level = (self.level * release).max(f[0].abs().max(f[1].abs()) * drive);
+                if self.level > 1.0 {
+                    f[0] /= self.level;
+                    f[1] /= self.level;
+                }
             }
             if self.gain != target {
                 self.gain += (target - self.gain) * smooth;
@@ -317,6 +377,28 @@ mod tests {
             .fold(0.0, f64::max);
         assert!(peak <= 1.01 && peak > 0.9, "peak {peak}");
         assert!((Biquad::peaking(48000.0, 1000.0, 6.0).magnitude_db(48000.0, 1000.0) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tone_width_and_loudness_work_without_clipping() {
+        let rms = |b: &[f64]| (b.iter().map(|x| x * x).sum::<f64>() / b.len() as f64).sqrt();
+        // Loud bass on the left, quieter highs on the right.
+        let sound = |level: f64| -> Vec<f64> {
+            (0..48_000).flat_map(|i| { let t = 2.0 * PI * i as f64 / 48_000.0; [level * (60.0 * t).sin(), level * 0.6 * (3000.0 * t).sin()] }).collect()
+        };
+        let all = DspSettings { tone: [8.0, 8.0, 8.0], width: 1.0, boost: 1.0, ..Default::default() };
+        let mut loud = sound(1.0);
+        settled(all).process(&mut loud);
+        assert!(loud.iter().all(|x| x.abs() <= 1.0 + 1e-9), "clips");
+        let (mut quiet, plain) = (sound(0.1), sound(0.1));
+        settled(DspSettings { boost: 1.0, ..Default::default() }).process(&mut quiet);
+        assert!((rms(&quiet) / rms(&plain) - 10f64.powf(BOOST_DB / 20.0)).abs() < 0.01, "quiet music gets the full boost");
+        let mut mono: Vec<f64> = (0..9600).flat_map(|i| [(i as f64 * 0.05).sin() * 0.5; 2]).collect();
+        settled(DspSettings { width: 1.0, ..Default::default() }).process(&mut mono);
+        assert!(mono.chunks_exact(2).all(|f| f[0] == f[1]), "the middle stays in the middle");
+        let s = DspSettings { tone: [6.0, 0.0, 0.0], ..Default::default() };
+        assert!(s.eq_active() && s.colours() && !s.pure().colours());
+        assert!(!settled(DspSettings { width: 0.2, ..Default::default() }).is_neutral());
     }
 
     #[test]
