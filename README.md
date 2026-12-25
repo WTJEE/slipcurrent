@@ -46,7 +46,7 @@ No player can improve on a lossless file. What it can do is leave it untouched, 
 
 Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type.
 
-Behind it all, waves and a globe made of thousands of points move in the colours of the song. They rest when the music does, and you can turn them off in Settings.
+Behind it all, waves and a flowing cloud made of thousands of points move in the colours of the song. They rest when the music does, and you can turn them off in Settings.
 
 | Key | Action |
 | --- | --- |

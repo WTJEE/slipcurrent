@@ -1,4 +1,4 @@
-//! The living background: hills of light made of thousands of fine points, a globe of
+//! The living background: hills of light made of thousands of fine points, a cloud of
 //! sparks above them, and the small wave that carries the progress line.
 //!
 //! Every point adds its light to one plane of brightness at the full resolution of
@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 const COLS: usize = 300;
 const ROWS: usize = 120;
-const SPARKS: usize = 9500;
+const SPARKS: usize = 14_000;
 const CORE: usize = 1300;
 /// Steps of brightness that can be told apart.
 const LEVELS: usize = 1024;
@@ -24,7 +24,7 @@ const MOST: f32 = 1_700_000.0;
 /// Where the background is shown.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Place {
-    /// Behind the greeting, with the globe.
+    /// Behind the greeting, with the cloud.
     Hero,
     /// Lists stay on plain black.
     Quiet,
@@ -41,8 +41,8 @@ pub struct Room {
     pub w: f32,
     pub h: f32,
     pub scale: f32,
-    /// Middle of the globe from the left, and its radius.
-    pub globe: (f32, f32),
+    /// Middle of the cloud from the left, and its radius.
+    pub cloud: (f32, f32),
 }
 
 struct Spark {
@@ -146,28 +146,17 @@ impl Waves {
         };
         let mut sparks = Vec::with_capacity(SPARKS + CORE);
         for i in 0..SPARKS + CORE {
-            let mut loose = |k: f32| (random() + random() + random() - 1.5) * k;
             let at = if i >= SPARKS {
-                [loose(0.16), loose(0.16), loose(0.16)]
+                let mut loose = || (random() + random() + random() - 1.5) * 0.17;
+                [loose(), loose(), loose()]
             } else {
-                // Eight meridians and seven parallels, strewn a little.
-                let (lat, lon) = if i % 15 < 8 {
-                    ((loose(1.0) * 1.2).clamp(-1.0, 1.0) * PI * 0.5, (i % 15) as f32 / 8.0 * TAU + loose(0.035))
-                } else {
-                    (((i % 15 - 8) as f32 - 3.0) / 3.6 * PI * 0.5 + loose(0.035), 0.0)
-                };
-                let r = 1.0 + loose(0.025);
-                [lat, lon, r]
+                // Evenly over a sphere; the folds come from the movement.
+                let (y, turn) = (1.0 - 2.0 * (i as f32 + 0.5) / SPARKS as f32, i as f32 * 2.399_963);
+                let r = (1.0 - y * y).sqrt();
+                [r * turn.sin(), y, r * turn.cos()]
             };
-            let (a, b) = (random(), random());
-            let at = if i >= SPARKS {
-                at
-            } else {
-                let lat = if i % 15 < 8 { (a * 2.0 - 1.0) * PI * 0.5 + at[0] * 0.02 } else { at[0] };
-                let lon = if i % 15 < 8 { at[1] } else { a * TAU };
-                [lat.cos() * lon.sin() * at[2], lat.sin() * at[2], lat.cos() * lon.cos() * at[2]]
-            };
-            sparks.push(Spark { at, light: 0.25 + 0.75 * b * b, big: random() > 0.955, beat: random() * TAU });
+            let b = random();
+            sparks.push(Spark { at, light: 0.30 + 0.70 * b * b, big: random() > 0.965, beat: random() * TAU });
         }
         Self {
             sparks,
@@ -260,8 +249,8 @@ impl Waves {
         let area = (((room.w * k).round() as usize).max(8), ((high * k).round() as usize).max(8));
         self.plane.resize(area.0 * area.1, 0);
         self.hills(area, k, high);
-        if place == Place::Hero && room.globe.1 > 20.0 {
-            self.globe(area, k);
+        if place == Place::Hero && room.cloud.1 > 20.0 {
+            self.cloud(area, k);
         }
         let img = develop(&mut self.plane, area, &self.ink, false);
         let bounds = Bounds::new(point(px(0.0), px(top)), size(px(room.w), px(high)));
@@ -322,7 +311,7 @@ impl Waves {
                 let crest = smooth((y + 0.55) * 0.75);
                 let side = smooth(0.5 + slope * 0.75);
                 let near = 1.0 - smooth((v - 0.62) / 0.38);
-                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { 1.0 } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) };
+                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { 1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) };
                 if lum > 1.0 {
                     add(&mut self.plane, area, sx, sy, lum * 1.5);
                 }
@@ -330,26 +319,51 @@ impl Waves {
         }
     }
 
-    /// A globe of sparks turning around a bright heart.
-    fn globe(&mut self, area: (usize, usize), k: f32) {
-        let (cx, r) = (self.room.globe.0 * k, self.room.globe.1 * k * (1.0 + 0.10 * self.shake));
-        let cy = self.room.globe.1 * k + 20.0 * k + (self.time * 0.6).sin() * 4.0 * k;
-        let (ys, yc) = (self.time * 0.16 + self.lean.1[0] * 0.5).sin_cos();
-        let (ts, tc) = (0.42 + self.lean.1[1] * 0.25).sin_cos();
-        let (zs, zc) = 0.22f32.sin_cos();
+    /// A cloud of sparks, flowing and folding like cloth around a bright heart.
+    fn cloud(&mut self, area: (usize, usize), k: f32) {
+        let (cx, r) = (self.room.cloud.0 * k, self.room.cloud.1 * k * (0.90 + 0.10 * self.shake));
+        let cy = self.room.cloud.1 * k + 20.0 * k + (self.time * 0.6).sin() * 3.0 * k;
+        let t = self.time;
+        let (ys, yc) = (t * 0.14 + self.lean.1[0] * 0.6).sin_cos();
+        let (ts, tc) = (0.35 + self.lean.1[1] * 0.3).sin_cos();
         let rise = smooth(self.rise);
         let bright = 1.0 + 0.8 * self.shake;
+        let deep = 0.27 + 0.10 * self.shake;
+
+        // A soft glow behind it all.
+        let reach = r * 1.9;
+        let (x0, x1) = ((cx - reach).max(0.0) as usize, ((cx + reach) as usize).min(area.0));
+        for y in (cy - reach).max(0.0) as usize..((cy + reach) as usize).min(area.1) {
+            let dy = (y as f32 - cy) / reach;
+            for x in x0..x1 {
+                let dx = (x as f32 - cx) / reach;
+                let d = 1.0 - (dx * dx + dy * dy);
+                if d > 0.0 {
+                    self.plane[y * area.0 + x] += (d * d * d * 120.0 * rise * bright) as u16;
+                }
+            }
+        }
+
         for (i, s) in self.sparks.iter().enumerate() {
-            let [x, y, z] = s.at;
+            let [mut x, mut y, mut z] = s.at;
+            let mut edge = 1.0;
+            if i < SPARKS {
+                // Two slow swells push the surface in and out, a third one shears it.
+                let a = (x * 2.3 + t * 0.50 + 1.3 * (y * 1.7 - t * 0.31).sin()).sin();
+                let b = (y * 3.1 - t * 0.43 + 1.5 * (z * 1.9 + t * 0.27).cos()).sin();
+                let c = (z * 2.7 + t * 0.37 + a * 0.8).sin();
+                let push = 1.0 + deep * (a * 0.8 + b * 0.7);
+                (x, y, z) = (x * push + 0.20 * c, y * push + 0.13 * a, z * push + 0.20 * b);
+                edge = 0.55 + 0.45 * (a * b).abs();
+            }
             let (x, z) = (x * yc + z * ys, z * yc - x * ys);
             let (y, z) = (y * tc - z * ts, z * tc + y * ts);
-            let (x, y) = (x * zc - y * zs, y * zc + x * zs);
-            let p = 3.6 / (3.6 - z);
-            let depth = smooth((z + 1.25) / 2.1);
-            let twinkle = 0.72 + 0.28 * (self.time * 1.7 + s.beat).sin();
-            let v = s.light * (0.10 + 0.90 * depth) * twinkle * rise * bright * if i >= SPARKS { 760.0 } else { 900.0 };
+            let p = 3.8 / (3.8 - z);
+            let depth = smooth((z + 1.4) / 2.4);
+            let twinkle = 0.75 + 0.25 * (t * 1.7 + s.beat).sin();
+            let v = s.light * edge * (0.16 + 0.84 * depth) * twinkle * rise * bright * if i >= SPARKS { 620.0 } else { 700.0 };
             let (x, y) = (cx + x * p * r, cy - y * p * r);
-            if s.big && depth > 0.4 { add_big(&mut self.plane, area, x, y, v * 1.5) } else { add(&mut self.plane, area, x, y, v) }
+            if s.big && depth > 0.35 { add_big(&mut self.plane, area, x, y, v * 1.7) } else { add(&mut self.plane, area, x, y, v) }
         }
     }
 
@@ -357,28 +371,28 @@ impl Waves {
     /// sound, bright where the song has been. `w` and `h` are its size in the window.
     #[expect(clippy::too_many_arguments)]
     pub fn draw_line(&mut self, w: f32, h: f32, scale: f32, progress: f32, bands: &[f32], shape: Option<&[f32]>, old: &mut Vec<Arc<RenderImage>>) {
-        const ROWS: usize = 7;
+        const ROWS: usize = 9;
         if self.swell == 0.0 || w < 40.0 {
             old.extend(self.line.take());
             return;
         }
         let area = (((w * scale).round() as usize).max(8), ((h * scale).round() as usize).max(8));
         let mut plane = vec![0u16; area.0 * area.1];
-        let n = (w / 3.4) as usize;
+        let n = (w / 3.6) as usize;
         let t = self.time;
         for i in 0..n {
             let x = (i as f32 + 0.5) / n as f32;
             let at = x * w / 100.0;
             let loud = if bands.is_empty() {
-                0.62 + 0.22 * (at * 1.1 - t * 0.9).sin() + 0.16 * (at * 2.3 + t * 1.5).sin()
+                0.78 + 0.16 * (at * 1.1 - t * 0.9).sin() + 0.16 * (at * 2.3 + t * 1.5).sin()
             } else {
                 // Bass in the middle, treble towards both ends.
                 let f = (x * 2.0 - 1.0).abs() * (bands.len() - 1) as f32;
                 let (i, k) = (f as usize, f.fract());
-                0.34 + 1.0 * (bands[i] + (bands[(i + 1).min(bands.len() - 1)] - bands[i]) * k)
+                0.55 + 0.9 * (bands[i] + (bands[(i + 1).min(bands.len() - 1)] - bands[i]) * k)
             };
             // Loud parts of the song stand taller, wherever it is now.
-            let loud = loud * shape.filter(|s| !s.is_empty()).map_or(1.0, |s| 0.45 + 0.85 * s[((x * s.len() as f32) as usize).min(s.len() - 1)]);
+            let loud = loud * shape.filter(|s| !s.is_empty()).map_or(1.0, |s| 0.62 + 0.70 * s[((x * s.len() as f32) as usize).min(s.len() - 1)]);
             let ends = (x * PI).sin().max(0.0).powf(0.4);
             let ahead = (x - progress) * w;
             let lit = if ahead > 0.0 { 0.42 + 0.55 * (-ahead / 26.0).exp() } else { 0.72 + 0.60 * (ahead / 60.0).exp() };
@@ -387,9 +401,9 @@ impl Waves {
                 let a = at * 3.0 - t * 2.1 + d * 1.9;
                 let wave = 0.68 * a.sin() + 0.32 * (at * 5.7 + t * 1.6 + d * 2.6).sin();
                 let y = (wave * loud * (0.55 + 0.45 * d) + (d - 0.5) * 0.30) * ends * self.swell;
-                let v = 1900.0 * lit * ends * self.swell * (0.30 + 0.70 * d) * (0.65 + 0.35 * wave);
+                let v = 1700.0 * lit * ends * self.swell * (0.30 + 0.70 * d) * (0.65 + 0.35 * wave);
                 let (x, y) = (x * area.0 as f32, area.1 as f32 * (0.5 - y * 0.47));
-                if scale >= 1.5 { add_big(&mut plane, area, x, y, v) } else { add(&mut plane, area, x, y, v * 1.25) }
+                add_big(&mut plane, area, x, y, v * if scale >= 1.5 { 1.0 } else { 0.62 });
             }
         }
         old.extend(self.line.replace(develop(&mut plane, area, &self.ink, true)));
@@ -405,7 +419,7 @@ pub fn tones(h1: f32, h2: f32, s: f32) -> Tones {
 mod tests {
     use super::*;
 
-    const ROOM: Room = Room { w: 1320.0, h: 840.0, scale: 1.0, globe: (900.0, 110.0) };
+    const ROOM: Room = Room { w: 1320.0, h: 840.0, scale: 1.0, cloud: (900.0, 110.0) };
 
     #[test]
     fn silence_and_lists_cost_nothing() {

@@ -140,8 +140,8 @@ enum Fetch<T> {
 }
 
 /// Height of the wave on the progress line, in the bar and in the full player.
-const SURF: f32 = 50.0;
-const SURF_BIG: f32 = 72.0;
+const SURF: f32 = 54.0;
+const SURF_BIG: f32 = 92.0;
 
 pub struct Shell {
     focus: FocusHandle,

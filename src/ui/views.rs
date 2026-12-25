@@ -109,7 +109,7 @@ fn pill(id: impl Into<ElementId>, name: Option<&str>, label: impl Into<SharedStr
         .text_size(px(13.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
-        .map(|d| if strong { d.bg(rgb(0xe9ebf0)).hover(|s| s.bg(white())) } else { d.bg(ink(0.10)).hover(|s| s.bg(ink(0.17))) })
+        .map(|d| if strong { d.bg(polish(0xffffff, 0xc4c6ce)).hover(|s| s.bg(polish(0xffffff, 0xe6e8ee))) } else { d.relative().bg(polish(0x35353b, 0x222226)).border_1().border_color(ink(0.09)).child(gleam(0.26)).hover(|s| s.bg(polish(0x46464e, 0x2e2e34))) })
         .children(name.map(|n| icon(n, 16., fg)))
         .child(label.into())
 }
@@ -163,22 +163,34 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
-/// The colour of the panels around the black middle, and of cards lying on it.
+/// The colour at the foot of the panels around the black middle.
 fn panel() -> Hsla {
-    rgb(0x121215).into()
+    rgb(0x0e0e10).into()
 }
 
-pub(super) fn card() -> Hsla {
-    rgb(0x1a1a1f).into()
+/// Lit from above, like polished metal.
+fn polish(top: u32, foot: u32) -> Background {
+    linear_gradient(180., linear_color_stop(rgb(top), 0.), linear_color_stop(rgb(foot), 1.))
 }
 
-pub(super) fn card_lit() -> Hsla {
-    rgb(0x26262d).into()
+/// Things that lie on a panel or on the black middle.
+pub(super) fn card() -> Background {
+    polish(0x27272c, 0x17171a)
 }
 
-/// A quiet flat surface. Only things that float over content are glass.
+pub(super) fn card_lit() -> Background {
+    polish(0x36363d, 0x222227)
+}
+
+/// The edge of a thing where the light from above catches it.
+pub(super) fn gleam(strong: f32) -> Div {
+    let half = |a: f32, b: f32| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(white().opacity(a), 0.), linear_color_stop(white().opacity(b), 1.)));
+    div().absolute().top_0().left(px(14.)).right(px(14.)).h(px(1.)).flex().child(half(0.0, strong)).child(half(strong, 0.0))
+}
+
+/// A polished panel. Only things that float over content are glass.
 fn surface() -> Div {
-    div().relative().rounded(px(16.)).bg(panel()).border_1().border_color(ink(0.055))
+    div().relative().rounded(px(16.)).bg(polish(0x1f1f23, 0x0e0e10)).border_1().border_color(ink(0.08)).child(gleam(0.34))
 }
 
 /// Names of the columns above a list of songs.
@@ -333,7 +345,7 @@ impl Shell {
 
     /// A rounded holder for a few controls.
     fn chip() -> Div {
-        div().relative().h(px(42.)).flex_none().rounded_full().bg(card())
+        div().relative().h(px(42.)).flex_none().rounded_full().bg(card()).border_1().border_color(ink(0.07)).child(gleam(0.28))
     }
 
     fn top_bar(&self, cx: &mut Cx) -> Div {
@@ -445,19 +457,21 @@ impl Shell {
             .flex_none()
             .w(px(w * items.len() as f32 + 6.0))
             .h(px(H + 6.0))
-            .p(px(3.))
+            .p(px(2.))
             .rounded_full()
-            .bg(ink(0.07))
+            .bg(rgba(0x00000066))
+            .border_1()
+            .border_color(ink(0.07))
             .children(on.map(|on| {
                 div()
                     .absolute()
-                    .top(px(3.))
+                    .top(px(2.))
                     .w(px(w))
                     .h(px(H))
                     .rounded_full()
-                    .bg(ink(0.92))
+                    .bg(polish(0xffffff, 0xc4c6ce))
                     .shadow_sm()
-                    .with_spring((id, 1000usize), spring().to(px(3.0 + w * on as f32)), |d, x| d.left(x))
+                    .with_spring((id, 1000usize), spring().to(px(2.0 + w * on as f32)), |d, x| d.left(x))
             }))
             .child(div().relative().flex().children(items.into_iter().enumerate().map(|(i, label)| {
                 let f = f.clone();
@@ -1098,7 +1112,11 @@ impl Shell {
                         .items_center()
                         .pl(px(7.))
                         .gap(px(12.))
+                        .relative()
                         .rounded(px(12.))
+                        .border_1()
+                        .border_color(ink(0.06))
+                        .child(gleam(0.22))
                         .bg(card())
                         .cursor_pointer()
                         .hover(|s| s.bg(card_lit()))
@@ -1424,7 +1442,7 @@ impl Shell {
                 .min_w_0()
                 .p(px(16.))
                 .rounded(px(18.))
-                .bg(ink(0.05))
+                .relative().bg(card()).border_1().border_color(ink(0.06)).child(gleam(0.22))
                 .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(label))
                 .child(div().mt(px(3.)).text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(value))
         };
@@ -2439,7 +2457,7 @@ impl Shell {
             .min_h_0()
             .into_any_element()
         };
-        let panel = div().flex_1().min_w_0().max_w(px(460.)).h(relative(0.92)).flex().flex_col().child(tabs).child(body);
+        let panel = surface().flex_1().min_w_0().max_w(px(470.)).h(relative(0.94)).p(px(16.)).flex().flex_col().overflow_hidden().child(tabs).child(body);
 
         div()
             .relative()
@@ -2601,12 +2619,12 @@ impl Render for Shell {
         let scale = window.scale_factor();
         let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 42.0);
         (self.stage, self.room) = if full {
-            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, globe: (0.0, 0.0) })
+            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, cloud: (0.0, 0.0) })
         } else {
-            // The globe hovers at the right end of the greeting.
+            // The cloud hovers at the right end of the greeting.
             let r = (self.page_w * 0.135).clamp(70.0, 98.0);
             let high = vh - y - SEAM * 2.0 - 82.0;
-            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, globe: (middle - PAD - r * 1.5, r) })
+            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, cloud: (middle - PAD - r * 1.5, r) })
         };
         let floor = black();
 
@@ -2645,7 +2663,7 @@ impl Render for Shell {
                         .flex()
                         .child(self.sidebar(cx))
                         // The content lies on the background itself; only what floats above it is glass.
-                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().rounded(px(16.)).border_1().border_color(ink(0.085)).child(page).child(
+                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().rounded(px(16.)).border_1().border_color(ink(0.12)).child(gleam(0.30)).child(page).child(
                             div().absolute().bottom_0().left_0().w_full().h(px(28.)).bg(linear_gradient(0., linear_color_stop(floor, 0.), linear_color_stop(floor.opacity(0.), 1.))),
                         ))
                         .children(panel),
