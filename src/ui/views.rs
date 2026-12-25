@@ -1,5 +1,9 @@
 //! Everything that is drawn.
 
+#[path = "spotify.rs"]
+mod spotify;
+pub(super) use spotify::Sp;
+
 use super::icons::icon;
 use super::*;
 use crate::audio::dsp::EQ_FREQS;
@@ -336,6 +340,7 @@ impl Shell {
                 .gap(px(2.))
                 .child(self.nav_item(0, "home", "Home", View::Home, cx))
                 .child(self.nav_item(1, "search", "Search", View::Search, cx))
+                .child(self.nav_item(2, "songs", "Spotify", View::Spotify, cx))
                 .child(
                     div()
                         .mt(px(14.))
@@ -473,6 +478,7 @@ impl Shell {
             .map(|d| if current { d.bg(ink(0.05)) } else { d.hover(|s| s.bg(ink(0.05))) })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.current.as_ref().is_some_and(|c| c.id == t1.id) && !this.restored {
+                    this.sp_leave();
                     this.toggle(cx);
                 } else {
                     let l = (*this.list).clone();
@@ -715,6 +721,8 @@ impl Shell {
             View::Downloads => self.downloads_page(cx),
             View::Sound => self.sound_page(cx),
             View::Settings => self.settings_page(cx),
+            View::Spotify => self.sp_page(cx),
+            View::SpotifyList(l) => self.sp_list_page(l, cx),
             View::NowPlaying => div().into_any_element(),
         }
     }
@@ -916,7 +924,10 @@ impl Shell {
 
     fn search_page(&mut self, cx: &mut Cx) -> AnyElement {
         let empty = self.search.read(cx).text().trim().is_empty();
-        let tabs = [("Songs", Tab::Online), ("Concerts", Tab::Concerts), ("Local files", Tab::Mine), ("My server", Tab::Server)];
+        let mut tabs = vec![("Songs", Tab::Online), ("Concerts", Tab::Concerts), ("Local files", Tab::Mine), ("My server", Tab::Server)];
+        if self.sp.connected() {
+            tabs.push(("Spotify", Tab::Spotify));
+        }
         let head = div().flex().flex_none().child(Self::choices().children(tabs.into_iter().enumerate().map(|(i, (label, tab))| {
             Self::segment(("tab", i), label, self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = tab;
@@ -931,6 +942,7 @@ impl Shell {
                 _ if !self.list.is_empty() => self.track_list(false, cx),
                 _ => note("Searching…").into_any_element(),
             },
+            Tab::Spotify => self.sp_results(cx),
             Tab::Mine if empty => note("Start typing to search your files.").into_any_element(),
             Tab::Mine if self.list.is_empty() => note("No results in your files.").into_any_element(),
             Tab::Mine => self.track_list(false, cx),
@@ -1629,7 +1641,12 @@ impl Shell {
                             )
                         }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| if now { this.toggle(cx) } else { this.play_at(ix, cx) }))
+                .on_click(cx.listener(move |this, _, _, cx| if now {
+                    this.sp_leave();
+                    this.toggle(cx)
+                } else {
+                    this.play_at(ix, cx)
+                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                     this.menu = Some(Menu { track: menu.clone(), at: e.position, queue_ix: Some(ix) });
                     cx.notify();
@@ -2214,7 +2231,7 @@ impl Render for Shell {
                         ))
                         .children(panel),
                 )
-                .child(self.capsule(vw > 1180.0, cx))
+                .child(if self.sp.front { self.sp_capsule(vw > 1180.0, cx) } else { self.capsule(vw > 1180.0, cx) })
         };
 
         div()

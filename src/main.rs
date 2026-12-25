@@ -8,6 +8,7 @@ mod model;
 mod net;
 mod paths;
 mod sources;
+mod spotify;
 mod ui;
 
 use gpui::*;

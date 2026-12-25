@@ -4573,8 +4573,10 @@ name = "slipcurrent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "crossbeam-channel",
  "directories",
+ "getrandom 0.3.4",
  "gpui",
  "gpui_platform",
  "image",
@@ -4588,6 +4590,7 @@ dependencies = [
  "rubato",
  "serde",
  "serde_json",
+ "sha2",
  "smallvec",
  "souvlaki",
  "symphonia",

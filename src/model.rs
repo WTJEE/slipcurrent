@@ -125,6 +125,8 @@ pub struct State {
     pub dsp: DspSettings,
     pub output: OutputSettings,
     pub server: Option<ServerLogin>,
+    /// Client ID of the user's own Spotify app. The sign-in itself lives in the Credential Manager.
+    pub spotify_id: String,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub queue: Vec<Track>,

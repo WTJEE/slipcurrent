@@ -129,7 +129,11 @@ fn folder_cover(p: &Path) -> Option<String> {
 
 /// Saves a downsized copy of cover art, once per distinct image.
 pub fn store_cover(data: &[u8]) -> Option<String> {
-    let out = paths::cache("covers").join(format!("{:x}.jpg", md5::compute(data)));
+    store_cover_in("covers", data)
+}
+
+pub fn store_cover_in(kind: &str, data: &[u8]) -> Option<String> {
+    let out = paths::cache(kind).join(format!("{:x}.jpg", md5::compute(data)));
     if out.is_file() {
         return Some(out.to_string_lossy().into());
     }

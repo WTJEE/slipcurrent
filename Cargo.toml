@@ -27,6 +27,9 @@ souvlaki = "0.9.3"
 unicode-segmentation = "1.14.0"
 ureq = { version = "3.6.0", features = ["json"] }
 keyring = { version = "3.6.3", features = ["windows-native"] }
+base64 = "0.22"
+sha2 = "0.11"
+getrandom = "0.3"
 
 [profile.release]
 debug = 0

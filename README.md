@@ -12,7 +12,17 @@ A native music player for Windows, written in Rust with [GPUI](https://www.gpui.
 - **Your files**: choose a folder in Settings, or drop one on the window.
 - **Your server**: Navidrome, Gonic and other Subsonic-compatible servers.
 
-There is no major-label catalogue, and nothing here downloads from Spotify.
+- **Spotify**, in its own section: your playlists, liked songs and search, through the official Web API. Songs play in your Spotify app, which Slipcurrent controls, so they don't go through the lossless output described below. Nothing is downloaded.
+
+### Connecting Spotify
+
+Spotify gives each app access for only a few people, so everyone brings their own Client ID. You need Spotify Premium.
+
+1. Create an app in the [Spotify dashboard](https://developer.spotify.com/dashboard) and choose **Web API**.
+2. Add the redirect URI `http://127.0.0.1:8898/callback`.
+3. Open **Spotify** in Slipcurrent, paste the **Client ID** and sign in. The Client Secret is never needed.
+
+Your sign-in is kept in Windows Credential Manager. **Disconnect** removes it.
 
 ## Sound
 

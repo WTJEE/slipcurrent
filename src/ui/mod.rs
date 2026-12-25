@@ -42,6 +42,8 @@ pub enum View {
     Sound,
     Settings,
     NowPlaying,
+    Spotify,
+    SpotifyList(crate::spotify::List),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +66,7 @@ enum Tab {
     Mine,
     Concerts,
     Server,
+    Spotify,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,6 +106,7 @@ enum Msg {
     Remote(String, Result<Vec<Track>, String>),
     Login(ServerLogin, Result<(), String>),
     Devices(Vec<DeviceInfo>),
+    Spotify(crate::spotify::Event),
 }
 
 /// Answers of the online searches, kept for a few minutes so repeated searches are instant.
@@ -182,6 +186,7 @@ pub struct Shell {
     search: Entity<TextInput>,
     name: Entity<TextInput>,
     login: [Entity<TextInput>; 3],
+    sp: views::Sp,
     login_state: Fetch<()>,
     tab: Tab,
     shelf: Shelf,
@@ -220,6 +225,11 @@ fn rng() -> usize {
     std::collections::hash_map::RandomState::new().build_hasher().finish() as usize
 }
 
+/// Art that has to be fetched before it can be shown.
+fn remote_cover(c: &str) -> bool {
+    ["https://", "server-cover:", crate::spotify::COVER].iter().any(|p| c.starts_with(p))
+}
+
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut state: State = paths::load_json("state.json");
@@ -250,6 +260,14 @@ impl Shell {
             cx.new(|cx| TextInput::new("Username", false, cx)),
             cx.new(|cx| TextInput::new("Password", true, cx)),
         ];
+        let client_id = cx.new(|cx| TextInput::new("Client ID", false, cx));
+        client_id.update(cx, |i, cx| i.set_text(&state.spotify_id, cx));
+        cx.subscribe(&client_id, |this: &mut Self, _, e: &InputEvent, cx| {
+            if let InputEvent::Enter = e {
+                this.sp_connect(cx);
+            }
+        })
+        .detach();
         if let Some(s) = &state.server {
             login[0].update(cx, |i, cx| i.set_text(&s.url, cx));
             login[1].update(cx, |i, cx| i.set_text(&s.user, cx));
@@ -261,7 +279,7 @@ impl Shell {
                     this.history.push(old);
                     this.menu = None;
                 }
-                this.query_due = Some(Instant::now() + Duration::from_millis(200));
+                this.query_due = Some(Instant::now() + Duration::from_millis(if this.tab == Tab::Spotify { 350 } else { 200 }));
                 this.refresh_list(cx);
             }
             InputEvent::Enter => {
@@ -336,6 +354,7 @@ impl Shell {
             name,
             login,
             login_state: Fetch::Idle,
+            sp: views::Sp::new(client_id),
             tab: Tab::Online,
             shelf: Shelf::Playlists,
             page_w: 600.0,
@@ -363,6 +382,7 @@ impl Shell {
             ticks: 0,
         };
         this.set_library(lib, cx);
+        this.sp_restore();
         this.rescan(cx);
         this.load_devices();
         this.load_popular(0);
@@ -473,7 +493,7 @@ impl Shell {
             }
             changed |= moving;
         }
-        let progress = self.status.playing && self.ticks.is_multiple_of(6);
+        let progress = (self.status.playing || self.sp.front && self.sp_playing()) && self.ticks.is_multiple_of(6);
         let downloading = self.ticks.is_multiple_of(8) && self.downloads.active() > 0;
         if changed || progress || downloading {
             cx.notify();
@@ -543,9 +563,10 @@ impl Shell {
     }
 
     fn on_media(&mut self, e: MediaControlEvent, cx: &mut Context<Self>) {
+        let playing = if self.sp.front { self.sp_playing() } else { self.status.playing };
         match e {
-            MediaControlEvent::Play if !self.status.playing => self.toggle(cx),
-            MediaControlEvent::Pause | MediaControlEvent::Stop if self.status.playing => self.toggle(cx),
+            MediaControlEvent::Play if !playing => self.toggle(cx),
+            MediaControlEvent::Pause | MediaControlEvent::Stop if playing => self.toggle(cx),
             MediaControlEvent::Toggle => self.toggle(cx),
             MediaControlEvent::Next => self.skip(cx),
             MediaControlEvent::Previous => self.previous(cx),
@@ -664,6 +685,7 @@ impl Shell {
                 Err(e) => self.login_state = Fetch::Failed(e),
             },
             Msg::Devices(d) => self.devices = d,
+            Msg::Spotify(e) => self.sp_event(e, cx),
         }
         cx.notify();
     }
@@ -767,6 +789,8 @@ impl Shell {
             View::Remote(a) => self.open_remote(a),
             View::Sound => self.load_devices(),
             View::Search => self.run_search(cx),
+            View::Spotify => self.sp_home(),
+            View::SpotifyList(l) => self.sp_open(&l),
             _ => {}
         }
         self.refresh_list(cx);
@@ -829,6 +853,10 @@ impl Shell {
             Tab::Concerts => 1,
             Tab::Server => 2,
             Tab::Mine => return,
+            Tab::Spotify => {
+                self.sp_search(q);
+                return cx.notify();
+            }
         };
         let failed = [matches!(self.online, Fetch::Failed(_)), matches!(self.archive, Fetch::Failed(_)), matches!(self.server, Fetch::Failed(_))][slot];
         if self.asked[slot].as_ref() == Some(&q) && !failed {
@@ -958,6 +986,7 @@ impl Shell {
 
     fn play_from(&mut self, ix: usize, start: f64, cx: &mut Context<Self>) {
         let Some(t) = self.state.queue.get(ix).cloned() else { return };
+        self.sp_leave();
         self.restored = false;
         self.token += 1;
         self.current_token = self.token;
@@ -1051,6 +1080,9 @@ impl Shell {
     }
 
     fn skip(&mut self, cx: &mut Context<Self>) {
+        if self.sp.front {
+            return self.sp_skip(true);
+        }
         let (pos, len) = (self.state.queue_pos, self.state.queue.len());
         if pos + 1 < len {
             self.play_at(pos + 1, cx);
@@ -1060,6 +1092,9 @@ impl Shell {
     }
 
     fn previous(&mut self, cx: &mut Context<Self>) {
+        if self.sp.front {
+            return self.sp_skip(false);
+        }
         if self.status.position > 3.0 || self.state.queue_pos == 0 {
             if self.restored { self.play_at(self.state.queue_pos, cx) } else { self.seek(0.0) }
         } else {
@@ -1068,6 +1103,9 @@ impl Shell {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.sp.front {
+            return self.sp_toggle(cx);
+        }
         if self.current.is_none() {
             if !self.lib.is_empty() {
                 self.play_shuffled(self.lib.clone(), cx);
@@ -1089,7 +1127,7 @@ impl Shell {
     }
 
     fn seek(&mut self, secs: f64) {
-        if self.restored || self.current.is_none() {
+        if self.restored || self.current.is_none() || self.sp.front {
             return;
         }
         let end = self.duration();
@@ -1283,7 +1321,7 @@ impl Shell {
 
     fn local_cover(&self, cover: Option<&str>) -> Option<String> {
         let c = cover?;
-        if c.starts_with("https://") || c.starts_with("server-cover:") {
+        if remote_cover(c) {
             self.covers.get(c).cloned().flatten()
         } else {
             Some(c.into())
@@ -1293,7 +1331,7 @@ impl Shell {
     /// Path to show now; starts fetching remote art the first time it is needed.
     fn cover(&mut self, cover: Option<&str>) -> Option<String> {
         let c = cover?;
-        if !(c.starts_with("https://") || c.starts_with("server-cover:")) {
+        if !remote_cover(c) {
             return Some(c.into());
         }
         if let Some(p) = self.covers.get(c) {
@@ -1416,6 +1454,7 @@ impl Shell {
         let typing = std::iter::once(&self.search)
             .chain([&self.name])
             .chain(&self.login)
+            .chain([&self.sp.field])
             .any(|i| i.read(cx).focus.is_focused(window));
         if typing {
             return;
@@ -1429,6 +1468,7 @@ impl Shell {
             "m" => self.mute(),
             "s" => self.toggle_shuffle(cx),
             "r" => self.cycle_repeat(cx),
+            "l" if self.sp.front => self.sp_like(cx),
             "l" => {
                 if let Some(t) = self.current.clone() {
                     self.like(&t, cx);

@@ -299,6 +299,9 @@ impl ServerLogin {
 
 /// Fetches remote cover art into the local cover cache.
 pub fn fetch_cover(cover: &str, server: Option<&ServerLogin>) -> Option<String> {
+    if let Some(url) = cover.strip_prefix(crate::spotify::COVER) {
+        return crate::library::store_cover_in("spotify", &net::bytes(url, 8 << 20).ok()?);
+    }
     let url = match cover.strip_prefix("server-cover:") {
         Some(id) => server?.url("getCoverArt", &[("id", id), ("size", "640")]),
         None if cover.starts_with("https://") => cover.to_string(),

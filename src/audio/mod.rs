@@ -86,6 +86,8 @@ impl Msg {
 struct Shared {
     generation: AtomicU64,
     playing: AtomicBool,
+    /// Another player needs the device now.
+    release: AtomicBool,
     dsp: Mutex<(u64, DspSettings)>,
     out: Mutex<(u64, OutputSettings)>,
     status: Mutex<Status>,
@@ -111,6 +113,7 @@ impl Engine {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             playing: AtomicBool::new(false),
+            release: AtomicBool::new(false),
             dsp: Mutex::new((0, dsp)),
             out: Mutex::new((0, out)),
             status: Default::default(),
@@ -169,6 +172,12 @@ impl Engine {
 
     pub fn set_playing(&self, on: bool) {
         self.shared.playing.store(on, SeqCst);
+    }
+
+    /// Pauses and gives the device up at once, so another app can be heard.
+    pub fn yield_device(&self) {
+        self.set_playing(false);
+        self.shared.release.store(true, SeqCst);
     }
 
     pub fn set_dsp(&self, s: DspSettings) {
@@ -442,7 +451,7 @@ impl Renderer {
             if !playing && (!self.running || self.chain.faded_out()) {
                 self.halt();
                 // Give the device back to other programs after a short pause.
-                if idle_since.elapsed() > Duration::from_secs(4) {
+                if self.shared.release.swap(false, SeqCst) || idle_since.elapsed() > Duration::from_secs(4) {
                     self.out = None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
