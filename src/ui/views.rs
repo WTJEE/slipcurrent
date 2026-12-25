@@ -1178,7 +1178,7 @@ impl Shell {
                 .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(label))
                 .child(div().mt(px(3.)).text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(value))
         };
-        let path = match (&self.status.path, self.current.is_some() && !self.restored) {
+        let path = match (&self.status.path, self.current.is_some() && !self.restored && !self.sp.front) {
             (Some(p), true) => {
                 let s = &self.status.source;
                 let khz = |r: u32| format!("{} kHz", r as f64 / 1000.0);
