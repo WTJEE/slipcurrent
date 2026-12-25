@@ -1065,7 +1065,7 @@ impl Shell {
         };
         let mut page = Self::scroll("home").track_scroll(&self.home_scroll).child(
             div()
-                .h(px(self.room.head.1 * 0.80))
+                .h(px(self.room.cloud.1 * 0.80))
                 .flex_none()
                 .flex()
                 .items_end()
@@ -2697,12 +2697,12 @@ impl Render for Shell {
         let scale = window.scale_factor();
         let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 46.0);
         (self.stage, self.room) = if full {
-            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, head: (0.0, 0.0) })
+            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, cloud: (0.0, 0.0) })
         } else {
-            // The head stands at the right end of the greeting.
+            // The cloud hovers at the right end of the greeting.
             let high = vh - y - SEAM - DOCK;
             let tall = (high * 0.44).clamp(230.0, 420.0).min(self.page_w * 0.52);
-            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, head: (middle - PAD - tall * 0.42, tall) })
+            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, cloud: (middle - PAD - tall * 0.44, tall) })
         };
 
         let body = if full {

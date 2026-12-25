@@ -7,6 +7,7 @@ mod library;
 mod model;
 mod net;
 mod paths;
+mod single;
 mod soloist;
 mod sources;
 mod spotify;
@@ -23,6 +24,9 @@ const INTER: [&[u8]; 4] = [
 ];
 
 fn main() {
+    if !single::settle() {
+        return;
+    }
     gpui_platform::application().with_assets(ui::icons::Icons).run(|cx: &mut App| {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         if let Err(e) = cx.text_system().add_fonts(INTER.iter().map(|f| (*f).into()).collect()) {

@@ -307,6 +307,9 @@ fn attend(key: Option<String>, mut setup: Setup, cmds: &Receiver<Cmd>, tell: &dy
             End::Exited(code) => {
                 crashes = if started.elapsed() > Duration::from_secs(300) { 1 } else { crashes + 1 };
                 if crashes > 3 {
+                    if std::fs::read_to_string(home().join("log.txt")).is_ok_and(|l| l.contains("another session is running")) {
+                        return Err("Another copy of Slipcurrent is using Spotify's player. Close it and try again.".into());
+                    }
                     let code = code.map(|c| format!(" (code {c})")).unwrap_or_default();
                     return Err(format!("Spotify's player keeps stopping{code}"));
                 }

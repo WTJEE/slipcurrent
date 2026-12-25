@@ -568,7 +568,7 @@ impl Shell {
         }
         let place = match self.view {
             View::NowPlaying => waves::Place::Stage,
-            View::Home if f32::from(self.home_scroll.offset().y) > -self.room.head.1 - 70.0 => waves::Place::Hero,
+            View::Home if f32::from(self.home_scroll.offset().y) > -self.room.cloud.1 - 70.0 => waves::Place::Hero,
             _ => waves::Place::Quiet,
         };
         let playing = !self.state.still && if self.sp.front { self.sp_playing() } else { self.status.playing && !self.status.buffering };
