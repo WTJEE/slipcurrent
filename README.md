@@ -1,9 +1,14 @@
+<img src="assets/icon.png" width="96" alt="">
+
 # Slipcurrent
 
-A native music player for Windows, written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
+A native music player written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
 
 ![Home, with the library on the left and the queue on the right](docs/home.png)
-![The full player](docs/player.png)
+
+| The full player, with synced lyrics | Equalizer and spatial audio |
+| --- | --- |
+| ![The full player](docs/player.png) | ![The Sound page](docs/sound.png) |
 
 ## Where the music comes from
 
