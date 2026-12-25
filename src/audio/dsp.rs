@@ -22,6 +22,69 @@ pub struct DspSettings {
     pub width: f64,
     /// Extra loudness, 0 to 1. A limiter keeps the peaks in place.
     pub boost: f64,
+    /// Left to right, -1 to 1.
+    pub balance: f64,
+    /// More bass and treble the quieter it plays, as the ear needs it.
+    pub full: bool,
+    /// Seconds two songs overlap; 0 joins them without a gap.
+    pub crossfade: f64,
+    /// Correction for the listener's own headphones.
+    pub phones: Option<Phones>,
+    pub phones_on: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Shape {
+    Peak,
+    Low,
+    High,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Filter {
+    pub shape: Shape,
+    pub freq: f64,
+    pub gain: f64,
+    pub q: f64,
+}
+
+/// Measured correction for one model of headphones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Phones {
+    pub name: String,
+    pub filters: Vec<Filter>,
+}
+
+impl Phones {
+    /// Reads the parametric format that AutoEq and Equalizer APO share. The preamp line is
+    /// not needed, because headroom is worked out from the filters.
+    pub fn parse(name: &str, text: &str) -> Option<Self> {
+        let mut filters = vec![];
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let Some(on) = words.iter().position(|w| w.eq_ignore_ascii_case("on")) else { continue };
+            if !words[0].eq_ignore_ascii_case("filter") {
+                continue;
+            }
+            let after = |key: &str| -> Option<f64> {
+                let at = words.iter().position(|w| w.eq_ignore_ascii_case(key))?;
+                words.get(at + 1)?.replace(',', ".").parse().ok()
+            };
+            let shape = match words.get(on + 1).map(|w| w.to_ascii_uppercase()).as_deref() {
+                Some("PK" | "PEQ") => Shape::Peak,
+                Some("LS" | "LSC" | "LSQ") => Shape::Low,
+                Some("HS" | "HSC" | "HSQ") => Shape::High,
+                _ => continue,
+            };
+            let (Some(freq), Some(gain)) = (after("fc"), after("gain")) else { continue };
+            let q = after("q").unwrap_or(std::f64::consts::FRAC_1_SQRT_2);
+            if (10.0..=24_000.0).contains(&freq) && gain.abs() <= 30.0 && (0.05..=30.0).contains(&q) {
+                filters.push(Filter { shape, freq, gain, q });
+            }
+        }
+        filters.truncate(40);
+        (!filters.is_empty()).then(|| Self { name: name.into(), filters })
+    }
 }
 
 /// How strongly each tone control moves each equalizer band.
@@ -35,7 +98,7 @@ const BOOST_DB: f64 = 9.0;
 
 impl Default for DspSettings {
     fn default() -> Self {
-        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false, tone: [0.0; 3], width: 0.0, boost: 0.0 }
+        Self { volume: 1.0, eq_on: false, eq: [0.0; 10], replay_gain: false, crossfeed: false, tone: [0.0; 3], width: 0.0, boost: 0.0, balance: 0.0, full: false, crossfade: 0.0, phones: None, phones_on: false }
     }
 }
 
@@ -51,12 +114,26 @@ impl DspSettings {
 
     /// Anything but the volume that changes the sound.
     pub fn colours(&self) -> bool {
-        self.eq_active() || self.crossfeed || self.replay_gain || self.width > 0.0 || self.boost > 0.0
+        self.eq_active() || self.crossfeed || self.replay_gain || self.width > 0.0 || self.boost > 0.0 || self.balance != 0.0 || self.full || self.crossfade > 0.0 || self.correction().is_some()
+    }
+
+    pub fn correction(&self) -> Option<&Phones> {
+        self.phones.as_ref().filter(|_| self.phones_on)
+    }
+
+    /// Lift of the lowest and the highest notes in dB for the volume set.
+    fn lift(&self) -> [f64; 2] {
+        let v = self.volume_gain();
+        if !self.full || v >= 1.0 || v <= 0.0 {
+            return [0.0; 2];
+        }
+        let down = -20.0 * v.log10();
+        [(down * 0.28).min(10.0), (down * 0.11).min(4.0)]
     }
 
     /// Every effect off; the volume stays.
     pub fn pure(&self) -> Self {
-        Self { volume: self.volume, ..Default::default() }
+        Self { volume: self.volume, phones: self.phones.clone(), ..Default::default() }
     }
 
     /// Slider position to linear gain. Cubic taper; the top of the slider is exactly 1.
@@ -67,7 +144,7 @@ impl DspSettings {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Biquad {
+pub struct Biquad {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -77,8 +154,31 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn peaking(rate: f64, freq: f64, gain_db: f64) -> Self {
-        let q = std::f64::consts::SQRT_2;
+    pub fn raw(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+        Self { b0, b1, b2, a1, a2, z: Default::default() }
+    }
+
+    fn of(rate: f64, f: &Filter) -> Self {
+        if f.shape == Shape::Peak {
+            return Self::peaking(rate, f.freq, f.gain, f.q);
+        }
+        let a = 10f64.powf(f.gain / 40.0);
+        let (sin, cos) = (2.0 * PI * f.freq / rate).sin_cos();
+        let slope = 2.0 * a.sqrt() * sin / (2.0 * f.q);
+        // A high shelf is a low shelf seen from the other end.
+        let s = if f.shape == Shape::Low { 1.0 } else { -1.0 };
+        let (up, down) = (a + 1.0, a - 1.0);
+        let a0 = up + s * down * cos + slope;
+        Self::raw(
+            a * (up - s * down * cos + slope) / a0,
+            s * 2.0 * a * (down - s * up * cos) / a0,
+            a * (up - s * down * cos - slope) / a0,
+            -s * 2.0 * (down + s * up * cos) / a0,
+            (up + s * down * cos - slope) / a0,
+        )
+    }
+
+    fn peaking(rate: f64, freq: f64, gain_db: f64, q: f64) -> Self {
         let a = 10f64.powf(gain_db / 40.0);
         let w = 2.0 * PI * freq / rate;
         let alpha = w.sin() / (2.0 * q);
@@ -94,7 +194,7 @@ impl Biquad {
     }
 
     #[inline]
-    fn run(&mut self, ch: usize, x: f64) -> f64 {
+    pub fn run(&mut self, ch: usize, x: f64) -> f64 {
         let z = &mut self.z[ch];
         let y = self.b0 * x + z[0];
         z[0] = self.b1 * x - self.a1 * y + z[1];
@@ -118,16 +218,80 @@ struct Crossfeed {
     lp: [f64; 2],
 }
 
+/// Looks a moment ahead and turns the sound down smoothly before a peak arrives, so
+/// that loud passages are held back without being bent.
+struct Limiter {
+    delay: Vec<[f64; 2]>,
+    /// Lowest gain needed within the time looked ahead, as (moment, gain).
+    low: std::collections::VecDeque<(u64, f64)>,
+    held: Vec<f64>,
+    sum: f64,
+    at: usize,
+    now: u64,
+    gain: f64,
+    release: f64,
+    last: [f64; 2],
+}
+
+impl Limiter {
+    fn new(rate: f64) -> Self {
+        let n = ((rate * 0.002) as usize).max(8);
+        Self { delay: vec![[0.0; 2]; n], low: Default::default(), held: vec![1.0; n], sum: n as f64, at: 0, now: 0, gain: 1.0, release: 1.0 - (-1.0 / (rate * 0.12)).exp(), last: [0.0; 2] }
+    }
+
+    fn reset(&mut self) {
+        self.delay.fill([0.0; 2]);
+        self.held.fill(1.0);
+        self.low.clear();
+        (self.sum, self.gain, self.last) = (self.held.len() as f64, 1.0, [0.0; 2]);
+    }
+
+    /// `drive` is what the sound is multiplied by afterwards.
+    #[inline]
+    fn run(&mut self, x: [f64; 2], drive: f64) -> [f64; 2] {
+        const CEILING: f64 = 0.98;
+        let n = self.delay.len() as u64;
+        // Between two samples the wave can rise a little above both.
+        let between = (0..2).map(|c| (x[c] + self.last[c]).abs() * 0.5 + (x[c] - self.last[c]).abs() * 0.12).fold(0.0, f64::max);
+        self.last = x;
+        let peak = x[0].abs().max(x[1].abs()).max(between) * drive;
+        let need = if peak > CEILING { CEILING / peak } else { 1.0 };
+        self.gain = (self.gain + (1.0 - self.gain) * self.release).min(need);
+        while self.low.back().is_some_and(|l| l.1 >= self.gain) {
+            self.low.pop_back();
+        }
+        self.low.push_back((self.now, self.gain));
+        if self.low[0].0 + n <= self.now {
+            self.low.pop_front();
+        }
+        self.now += 1;
+        // The average over the same time turns steps into slopes that are done when the peak is here.
+        let low = self.low[0].1;
+        self.sum += low - self.held[self.at];
+        self.held[self.at] = low;
+        let old = std::mem::replace(&mut self.delay[self.at], x);
+        self.at += 1;
+        if self.at == self.held.len() {
+            self.at = 0;
+            self.sum = self.held.iter().sum();
+        }
+        let g = (self.sum / n as f64).min(1.0);
+        [old[0] * g, old[1] * g]
+    }
+}
+
 pub struct Chain {
     rate: f64,
     settings: DspSettings,
     bands: Vec<Biquad>,
+    /// For the headphones.
+    phones: Vec<Biquad>,
+    /// Bass and treble for quiet listening.
+    lift: Vec<Biquad>,
     preamp: f64,
     crossfeed: Crossfeed,
-    track_gain: f64,
     gain: f64,
-    /// Peak level the limiter sees, falling slowly.
-    level: f64,
+    limiter: Limiter,
     /// Transport fade, 0..1. Prevents clicks on pause, seek and stop.
     fade: f64,
     pub fade_target: f64,
@@ -139,11 +303,12 @@ impl Chain {
             rate: rate as f64,
             settings: DspSettings::default(),
             bands: vec![],
+            phones: vec![],
+            lift: vec![],
             preamp: 1.0,
             crossfeed: Crossfeed::default(),
-            track_gain: 1.0,
             gain: 1.0,
-            level: 0.0,
+            limiter: Limiter::new(rate as f64),
             fade: 0.0,
             fade_target: 1.0,
         };
@@ -154,33 +319,60 @@ impl Chain {
 
     pub fn configure(&mut self, s: DspSettings) {
         let curve = s.curve();
-        if curve != self.settings.curve() {
-            let old = std::mem::take(&mut self.bands);
-            if s.eq_active() {
-                self.bands = EQ_FREQS
+        // Keep filter state so that dragging a slider does not click.
+        let renew = |new: Vec<Biquad>, old: &mut Vec<Biquad>| {
+            let was = std::mem::replace(old, new);
+            for (n, o) in old.iter_mut().zip(was) {
+                n.z = o.z;
+            }
+        };
+        let phones = s.correction() != self.settings.correction();
+        if phones {
+            let fit = |f: &&Filter| f.freq < self.rate * 0.45;
+            renew(s.correction().map(|p| p.filters.iter().filter(fit).map(|f| Biquad::of(self.rate, f)).collect()).unwrap_or_default(), &mut self.phones);
+        }
+        if s.lift() != self.settings.lift() {
+            let [low, high] = s.lift();
+            let shelves = [Filter { shape: Shape::Low, freq: 110.0, gain: low, q: 0.6 }, Filter { shape: Shape::High, freq: 8500.0, gain: high, q: 0.6 }];
+            renew(if low > 0.0 { shelves.iter().map(|f| Biquad::of(self.rate, f)).collect() } else { vec![] }, &mut self.lift);
+        }
+        if s.boost > 0.0 && self.settings.boost <= 0.0 {
+            self.limiter.reset();
+        }
+        if phones || curve != self.settings.curve() {
+            let new = if s.eq_active() {
+                EQ_FREQS
                     .iter()
                     .zip(curve)
                     .filter(|(f, _)| **f < self.rate * 0.45)
-                    .map(|(f, g)| Biquad::peaking(self.rate, *f, g))
-                    .collect();
-                // Keep filter state so that dragging a slider does not click.
-                for (n, o) in self.bands.iter_mut().zip(old) {
-                    n.z = o.z;
-                }
-            }
+                    .map(|(f, g)| Biquad::peaking(self.rate, *f, g, std::f64::consts::SQRT_2))
+                    .collect()
+            } else {
+                vec![]
+            };
+            renew(new, &mut self.bands);
             // Headroom equal to the highest point of the combined curve, so boosting never clips.
-            let peak = (0..200)
-                .map(|i| 20.0 * 1000f64.powf(i as f64 / 199.0))
+            let peak = (0..600)
+                .map(|i| 20.0 * 1000f64.powf(i as f64 / 599.0))
                 .filter(|f| *f < self.rate * 0.49)
-                .map(|f| self.bands.iter().map(|b| b.magnitude_db(self.rate, f)).sum::<f64>())
+                .map(|f| self.bands.iter().chain(&self.phones).map(|b| b.magnitude_db(self.rate, f)).sum::<f64>())
                 .fold(0.0, f64::max);
             self.preamp = 10f64.powf(-peak / 20.0);
         }
         self.settings = s;
     }
 
-    pub fn set_track_gain(&mut self, gain_db: Option<f64>, peak: Option<f64>) {
-        self.track_gain = match gain_db {
+    pub fn settings(&self) -> &DspSettings {
+        &self.settings
+    }
+
+    fn target_gain(&self) -> f64 {
+        self.settings.volume_gain() * self.preamp * self.boost() / self.side()
+    }
+
+    /// What one song is multiplied by so that all sound about equally loud.
+    pub fn track_gain(&self, gain_db: Option<f64>, peak: Option<f64>) -> f64 {
+        match gain_db.filter(|_| self.settings.replay_gain) {
             Some(db) => {
                 let g = 10f64.powf(db / 20.0);
                 match peak {
@@ -189,12 +381,7 @@ impl Chain {
                 }
             }
             None => 1.0,
-        };
-    }
-
-    fn target_gain(&self) -> f64 {
-        let rg = if self.settings.replay_gain { self.track_gain } else { 1.0 };
-        self.settings.volume_gain() * rg * self.preamp * self.boost() / self.side()
+        }
     }
 
     fn boost(&self) -> f64 {
@@ -209,7 +396,7 @@ impl Chain {
 
     /// True when `process` leaves samples untouched.
     pub fn is_neutral(&self) -> bool {
-        self.bands.is_empty() && !self.settings.crossfeed && self.settings.width <= 0.0 && self.settings.boost <= 0.0 && self.target_gain() == 1.0
+        self.bands.is_empty() && self.phones.is_empty() && self.lift.is_empty() && self.settings.balance == 0.0 && !self.settings.crossfeed && self.settings.width <= 0.0 && self.settings.boost <= 0.0 && self.target_gain() == 1.0
     }
 
     pub fn faded_out(&self) -> bool {
@@ -235,9 +422,10 @@ impl Chain {
         // What the signal is multiplied by before the volume, and so what the limiter has to catch.
         let volume = self.settings.volume_gain();
         let drive = if self.settings.boost > 0.0 && volume > 0.0 { target / volume } else { 0.0 };
-        let release = (-1.0 / (self.rate * 0.18)).exp();
+        let balance = self.settings.balance.clamp(-1.0, 1.0);
+        let sides = [(1.0 - balance).min(1.0), (1.0 + balance).min(1.0)];
         for f in buf.chunks_exact_mut(2) {
-            for b in &mut self.bands {
+            for b in self.bands.iter_mut().chain(&mut self.phones).chain(&mut self.lift) {
                 f[0] = b.run(0, f[0]);
                 f[1] = b.run(1, f[1]);
             }
@@ -253,11 +441,7 @@ impl Chain {
                 (f[0], f[1]) = (m + s, m - s);
             }
             if drive > 0.0 {
-                self.level = (self.level * release).max(f[0].abs().max(f[1].abs()) * drive);
-                if self.level > 1.0 {
-                    f[0] /= self.level;
-                    f[1] /= self.level;
-                }
+                [f[0], f[1]] = self.limiter.run([f[0], f[1]], drive);
             }
             if self.gain != target {
                 self.gain += (target - self.gain) * smooth;
@@ -273,9 +457,9 @@ impl Chain {
                 };
             }
             let g = self.gain * self.fade;
-            if g != 1.0 {
-                f[0] *= g;
-                f[1] *= g;
+            if g != 1.0 || balance != 0.0 {
+                f[0] *= g * sides[0];
+                f[1] *= g * sides[1];
             }
         }
     }
@@ -290,11 +474,14 @@ pub enum Sample {
 /// Quantiser. Adds TPDF dither only when precision is actually being thrown away.
 pub struct Quantizer {
     rng: u64,
+    /// Moves the rounding noise of 16 bits to where the ear is least sensitive.
+    pub shaped: bool,
+    errors: [[f64; 5]; 2],
 }
 
 impl Quantizer {
     pub fn new() -> Self {
-        Self { rng: 0x9E37_79B9_7F4A_7C15 }
+        Self { rng: 0x9E37_79B9_7F4A_7C15, shaped: false, errors: Default::default() }
     }
 
     #[inline]
@@ -316,7 +503,19 @@ impl Quantizer {
                     Sample::Int { store, valid } => {
                         let scale = (1i64 << (valid - 1)) as f64;
                         let d = if dither && ch < 2 { self.uniform() - self.uniform() } else { 0.0 };
-                        let v = (x * scale + d).round().clamp(-scale, scale - 1.0) as i64;
+                        let v = if dither && self.shaped && ch < 2 {
+                            // Lipshitz's five-step filter, made for 44.1 kHz.
+                            const SHAPE: [f64; 5] = [2.033, -2.165, 1.959, -1.590, 0.6149];
+                            let e = &mut self.errors[ch];
+                            let want = x * scale - SHAPE.iter().zip(&*e).map(|(c, e)| c * e).sum::<f64>();
+                            let got = (want + d).round();
+                            e.rotate_right(1);
+                            e[0] = (got - want).clamp(-2.0, 2.0);
+                            got
+                        } else {
+                            (x * scale + d).round()
+                        }
+                        .clamp(-scale, scale - 1.0) as i64;
                         let v = (v << (store - valid)) as i32;
                         out.extend_from_slice(&v.to_le_bytes()[..store as usize / 8]);
                     }
@@ -376,7 +575,7 @@ mod tests {
             })
             .fold(0.0, f64::max);
         assert!(peak <= 1.01 && peak > 0.9, "peak {peak}");
-        assert!((Biquad::peaking(48000.0, 1000.0, 6.0).magnitude_db(48000.0, 1000.0) - 6.0).abs() < 1e-9);
+        assert!((Biquad::peaking(48000.0, 1000.0, 6.0, 1.4).magnitude_db(48000.0, 1000.0) - 6.0).abs() < 1e-9);
     }
 
     #[test]
@@ -405,9 +604,69 @@ mod tests {
     fn volume_and_replay_gain_leave_neutral_state() {
         assert!(settled(DspSettings::default()).is_neutral());
         assert!(!settled(DspSettings { volume: 0.5, ..Default::default() }).is_neutral());
-        let mut c = settled(DspSettings { replay_gain: true, ..Default::default() });
-        c.set_track_gain(Some(6.0), Some(0.9));
-        assert!((c.target_gain() - 1.0 / 0.9).abs() < 1e-12, "peak must cap the gain");
+        let c = settled(DspSettings { replay_gain: true, ..Default::default() });
+        assert!((c.track_gain(Some(6.0), Some(0.9)) - 1.0 / 0.9).abs() < 1e-12, "peak must cap the gain");
+        assert_eq!(settled(DspSettings::default()).track_gain(Some(-6.0), None), 1.0);
+    }
+
+    #[test]
+    fn headphone_files_are_read_and_applied() {
+        let text = "Preamp: -6.1 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.70\nFilter 2: ON PK Fc 2000 Hz Gain -4.0 dB Q 1.41\nFilter 3: OFF PK Fc 50 Hz Gain 3 dB Q 1\nFilter 4: ON HSC Fc 10000 Hz Gain 3.0 dB Q 0.70\nrubbish";
+        let p = Phones::parse("Mine", text).unwrap();
+        assert_eq!(p.filters.len(), 3);
+        assert!(Phones::parse("x", "hello on earth").is_none());
+        let db = |f: usize, hz: f64| Biquad::of(48_000.0, &p.filters[f]).magnitude_db(48_000.0, hz);
+        assert!((db(0, 5.0) - 5.5).abs() < 0.1 && db(0, 5000.0).abs() < 0.1, "low shelf");
+        assert!((db(1, 2000.0) + 4.0).abs() < 0.01, "peak");
+        assert!((db(2, 23_000.0) - 3.0).abs() < 0.1 && db(2, 200.0).abs() < 0.1, "high shelf");
+        let s = DspSettings { phones: Some(p), phones_on: true, ..Default::default() };
+        let c = settled(s.clone());
+        assert!(!c.is_neutral() && c.preamp < 0.6, "headroom for the shelf");
+        assert!(s.pure().phones.is_some() && settled(s.pure()).is_neutral(), "kept, but off");
+    }
+
+    #[test]
+    fn quiet_listening_gets_fuller_and_never_louder_than_full_scale() {
+        let s = |v| DspSettings { volume: v, full: true, ..Default::default() };
+        assert!(settled(s(1.0)).is_neutral(), "nothing to make up for at full volume");
+        let level = |hz: f64| {
+            let mut c = settled(s(0.4));
+            let mut b: Vec<f64> = (0..96_000).flat_map(|i| [(2.0 * PI * hz * i as f64 / 48_000.0).sin(); 2]).collect();
+            c.process(&mut b);
+            b[96_000..].iter().fold(0f64, |a, x| a.max(x.abs()))
+        };
+        let (low, mid) = (level(40.0), level(1000.0));
+        assert!(low > mid * 1.5 && low < 1.0, "{low} {mid}");
+        let mut b = vec![0.5; 200];
+        settled(DspSettings { balance: 0.5, ..Default::default() }).process(&mut b);
+        assert!((b[0] - 0.25).abs() < 1e-9 && b[1] == 0.5, "to the right");
+    }
+
+    #[test]
+    fn limiter_bends_nothing_it_can_turn_down_in_time() {
+        // A tone that suddenly gets loud: after the limiter it must still be a clean tone.
+        let mut c = settled(DspSettings { boost: 1.0, ..Default::default() });
+        let mut b: Vec<f64> = (0..96_000).flat_map(|i| [(2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin() * if i < 24_000 { 0.05 } else { 0.9 }; 2]).collect();
+        c.process(&mut b);
+        assert!(b.iter().all(|x| x.abs() <= 1.0));
+        let x: Vec<f64> = b.chunks_exact(2).map(|f| f[0]).skip(48_000).take(4800).collect();
+        let fit = |hz: f64| {
+            let (s, c) = x.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, v)| { let (a, b) = (2.0 * PI * hz * i as f64 / 48_000.0).sin_cos(); (s + v * a, c + v * b) });
+            s.hypot(c) * 2.0 / x.len() as f64
+        };
+        assert!(fit(3000.0) < fit(1000.0) * 0.003, "third harmonic {} of {}", fit(3000.0), fit(1000.0));
+    }
+
+    #[test]
+    fn shaped_noise_leaves_the_middle_quieter() {
+        let noise = |shaped| {
+            let (mut q, mut out) = (Quantizer { shaped, ..Quantizer::new() }, vec![]);
+            q.write(&vec![0.0; 88_200], Sample::Int { store: 16, valid: 16 }, 2, true, &mut out);
+            let x: Vec<f64> = out.chunks_exact(4).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64).collect();
+            // Power around 3 to 4 kHz, where hearing is keenest.
+            (0..60).map(|k| { let w = 2.0 * PI * (3000.0 + k as f64 * 17.0) / 44_100.0; let (s, c) = x.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, v)| (s + v * (w * i as f64).sin(), c + v * (w * i as f64).cos())); s * s + c * c }).sum::<f64>()
+        };
+        assert!(noise(true) < noise(false) * 0.1);
     }
 
     #[test]

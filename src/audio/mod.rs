@@ -2,6 +2,7 @@
 
 pub mod decode;
 pub mod dsp;
+pub mod loudness;
 pub mod output;
 
 use anyhow::Result;
@@ -71,7 +72,7 @@ enum Cmd {
 }
 
 enum Msg {
-    Audio { generation: u64, token: u64, start: f64, info: SourceInfo, gain: (Option<f64>, Option<f64>), data: Vec<f64> },
+    Audio { generation: u64, token: u64, start: f64, info: SourceInfo, gain: (Option<f64>, Option<f64>), blend: f64, data: Vec<f64> },
     End { generation: u64 },
 }
 
@@ -306,6 +307,7 @@ fn decode_loop(cmd: Receiver<Cmd>, out: Sender<Msg>, shared: Arc<Shared>, ev: Se
                 start,
                 info: p.dec.info.clone(),
                 gain: (p.req.gain_db, p.req.peak),
+                blend: p.req.blend,
                 data,
             },
             r => {
@@ -415,6 +417,12 @@ struct Renderer {
     held: Option<Msg>,
     ended: bool,
     gain: (Option<f64>, Option<f64>),
+    /// Gain of the current song as applied so far.
+    level: f64,
+    /// Song the last block belonged to.
+    pulled: u64,
+    /// While two songs overlap: frames mixed so far, and how many there are.
+    mix: Option<(usize, usize)>,
     retry_at: Instant,
 }
 
@@ -440,6 +448,9 @@ impl Renderer {
             held: None,
             ended: false,
             gain: (None, None),
+            level: 1.0,
+            pulled: 0,
+            mix: None,
             retry_at: Instant::now(),
         }
     }
@@ -491,6 +502,8 @@ impl Renderer {
     fn clear(&mut self) {
         self.ready.clear();
         self.segments.clear();
+        self.mix = None;
+        self.pulled = 0;
         self.ended = false;
         self.src = None;
         self.src_rate = 0;
@@ -556,7 +569,6 @@ impl Renderer {
         if old_rate != Some(out.rate) {
             let dsp = self.shared.dsp.lock().1.clone();
             self.chain = Chain::new(out.rate, dsp);
-            self.chain.set_track_gain(self.gain.0, self.gain.1);
         }
         self.chain.restart_fade();
         self.out = Some(out);
@@ -571,7 +583,7 @@ impl Renderer {
         let Some(o) = &self.out else { return };
         let mut st = self.shared.status.lock();
         let resampled = o.rate != st.source.rate;
-        let processed = !self.chain.is_neutral();
+        let processed = !self.untouched();
         let out_bits = match o.sample {
             Sample::Int { valid, .. } => valid as u32,
             Sample::Float32 => 0,
@@ -590,6 +602,45 @@ impl Renderer {
         });
     }
 
+    /// True while samples reach the sound card as they were decoded.
+    fn untouched(&self) -> bool {
+        self.chain.is_neutral() && self.chain.settings().crossfade <= 0.0 && self.level == 1.0
+    }
+
+    /// Lines a block up with what is waiting: on top of the end of the last song while the
+    /// two overlap, behind it otherwise.
+    fn join(&mut self, buf: &[f64]) {
+        let mut buf = buf;
+        if let Some((done, all)) = &mut self.mix {
+            let n = (*all - *done).min(buf.len() / 2);
+            let from = self.ready.len() / 2 - (*all - *done);
+            for i in 0..n {
+                // Weights add up to one, so that the sum can't clip.
+                let k = ((*done + i) as f64 + 0.5) / *all as f64;
+                let up = (k * std::f64::consts::FRAC_PI_2).sin().powi(2);
+                for ch in 0..2 {
+                    let s = &mut self.ready[(from + i) * 2 + ch];
+                    *s = *s * (1.0 - up) + buf[i * 2 + ch] * up;
+                }
+            }
+            *done += n;
+            buf = &buf[n * 2..];
+            if *done == *all {
+                self.mix = None;
+            }
+        }
+        self.ready.extend(buf);
+    }
+
+    /// The new song ended before the old one had faded out: let the rest play.
+    fn unmix(&mut self) {
+        if let Some((done, all)) = self.mix.take()
+            && let Some(seg) = self.segments.back_mut()
+        {
+            seg.frames += all - done;
+        }
+    }
+
     /// Moves one decoded block through resampling and DSP into `ready`.
     /// Returns false when nothing could be added.
     fn pull(&mut self) -> Result<bool> {
@@ -606,10 +657,11 @@ impl Renderer {
         match msg {
             Msg::End { .. } => {
                 self.flush_resampler()?;
+                self.unmix();
                 self.ended = true;
                 Ok(false)
             }
-            Msg::Audio { generation, token, start, info, gain, data } => {
+            Msg::Audio { generation, token, start, info, gain, blend, data } => {
                 if self.out.is_none() || self.src_rate != info.rate {
                     let reopen = self.out.is_none() || self.needs_reopen(info.rate);
                     if self.src_rate != 0 {
@@ -619,11 +671,12 @@ impl Renderer {
                         // Play out the previous rate first.
                         self.src_rate = 0;
                         self.src = None;
-                        self.held = Some(Msg::Audio { generation, token, start, info, gain, data });
+                        self.unmix();
+                        self.held = Some(Msg::Audio { generation, token, start, info, gain, blend, data });
                         return Ok(false);
                     }
                     if reopen {
-                        let held = Msg::Audio { generation, token, start, info: info.clone(), gain, data };
+                        let held = Msg::Audio { generation, token, start, info: info.clone(), gain, blend, data };
                         if let Err(e) = self.open_for(info.rate) {
                             self.held = Some(held);
                             return Err(e);
@@ -638,10 +691,21 @@ impl Renderer {
                     self.src = if to != info.rate { Some(Src::new(info.rate, to)?) } else { None };
                     self.src_rate = info.rate;
                 }
-                if gain != self.gain {
-                    self.gain = gain;
-                    self.chain.set_track_gain(gain.0, gain.1);
+                let rate = self.out.as_ref().map_or(info.rate, |o| o.rate) as f64;
+                let fresh = token != self.pulled;
+                if fresh {
+                    self.unmix();
+                    let tail = self.segments.back().map_or(0, |s| s.frames);
+                    let over = ((blend * rate) as usize).min(tail);
+                    if self.pulled != 0 && over as f64 > rate * 0.05 {
+                        if let Some(seg) = self.segments.back_mut() {
+                            seg.frames -= over;
+                        }
+                        self.mix = Some((0, over));
+                    }
+                    self.pulled = token;
                 }
+                self.gain = gain;
                 let mut buf = match &mut self.src {
                     Some(s) => {
                         let mut v = vec![];
@@ -650,9 +714,20 @@ impl Renderer {
                     }
                     None => data,
                 };
-                self.chain.process(&mut buf);
+                let target = self.chain.track_gain(self.gain.0, self.gain.1);
+                if fresh {
+                    self.level = target;
+                }
+                if self.level != 1.0 || target != 1.0 {
+                    let step = 1.0 / (rate * 0.05);
+                    for f in buf.chunks_exact_mut(2) {
+                        self.level += (target - self.level).clamp(-step, step);
+                        f[0] *= self.level;
+                        f[1] *= self.level;
+                    }
+                }
                 self.segments.push_back(Segment { token, start, frames: buf.len() / 2, info });
-                self.ready.extend(buf);
+                self.join(&buf);
                 Ok(true)
             }
         }
@@ -667,11 +742,13 @@ impl Renderer {
         if let Some(s) = &mut self.src {
             let mut v = vec![];
             s.flush(&mut v)?;
-            self.chain.process(&mut v);
+            for x in &mut v {
+                *x *= self.level;
+            }
             if let Some(seg) = self.segments.back_mut() {
                 seg.frames += v.len() / 2;
             }
-            self.ready.extend(v);
+            self.join(&v);
         }
         self.src = None;
         self.src_rate = 0;
@@ -684,7 +761,9 @@ impl Renderer {
             self.ended = false;
         }
         let period = self.out.as_ref().map_or(1, |o| o.period_frames);
-        while self.ready.len() / 2 < period && !self.ended {
+        // To overlap two songs, the end of the first has to be here before the second begins.
+        let ahead = (self.chain.settings().crossfade * self.out.as_ref().map_or(0.0, |o| o.rate as f64)) as usize;
+        while self.ready.len() / 2 < period + ahead && !self.ended {
             if !self.pull()? {
                 break;
             }
@@ -716,8 +795,11 @@ impl Renderer {
         if want == 0 {
             return Ok(());
         }
-        let have = (self.ready.len() / 2).min(want);
+        // What the next song still has to be mixed into waits.
+        let open = self.mix.map_or(0, |(done, all)| all - done);
+        let have = (self.ready.len() / 2).saturating_sub(open).min(want);
         let mut frame: Vec<f64> = self.ready.drain(..have * 2).collect();
+        self.chain.process(&mut frame);
         frame.resize(want * 2, 0.0);
 
         let source_bits = self.segments.front().and_then(|s| s.info.bits);
@@ -725,12 +807,13 @@ impl Renderer {
             Sample::Float32 => false,
             Sample::Int { valid, .. } => {
                 let exact = self.src.is_none()
-                    && self.chain.is_neutral()
+                    && self.untouched()
                     && source_bits.is_some_and(|b| b <= valid as u32);
                 // Below 24 bits the rounding error of a 32-bit container is far under any DAC's noise.
                 !exact && valid < 32
             }
         };
+        self.quant.shaped = out.rate <= 48_000 && matches!(out.sample, Sample::Int { valid: 16, .. });
         let mut bytes = Vec::with_capacity(want * 8);
         self.quant.write(&frame, out.sample, out.channels, dither, &mut bytes);
         out.write(&bytes)?;
@@ -828,5 +911,51 @@ mod tests {
         let db = 10.0 * (rest / 0.125).log10();
         println!("resampler error {db:.1} dB");
         assert!(db < -100.0, "{db}");
+    }
+
+    /// Two songs of a second each, a constant 0.5 and a constant -0.5.
+    fn overlap(blend: f64) -> (Vec<f64>, Vec<(u64, usize)>) {
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(0),
+            playing: AtomicBool::new(true),
+            release: Default::default(),
+            handover: Default::default(),
+            dsp: Mutex::new((0, DspSettings::default())),
+            out: Mutex::new((0, OutputSettings::default())),
+            status: Default::default(),
+            scope: Default::default(),
+        });
+        let mut r = Renderer::new(bounded(1).1, shared, unbounded().0);
+        for (token, v) in [(1, 0.5), (2, -0.5)] {
+            for _ in 0..10 {
+                if token != r.pulled {
+                    r.unmix();
+                    let over = ((blend * 1000.0) as usize).min(r.segments.back().map_or(0, |s| s.frames));
+                    if r.pulled != 0 && over > 50 {
+                        r.segments.back_mut().unwrap().frames -= over;
+                        r.mix = Some((0, over));
+                    }
+                    r.pulled = token;
+                    r.segments.push_back(Segment { token, start: 0.0, frames: 0, info: SourceInfo::default() });
+                }
+                r.segments.back_mut().unwrap().frames += 100;
+                r.join(&[v; 200]);
+            }
+        }
+        r.unmix();
+        (r.ready.iter().copied().collect(), r.segments.iter().map(|s| (s.token, s.frames)).collect())
+    }
+
+    #[test]
+    fn songs_overlap_without_losing_a_frame() {
+        let (plain, seg) = overlap(0.0);
+        assert_eq!((plain.len(), seg), (4000, vec![(1, 1000), (2, 1000)]));
+        let (mixed, seg) = overlap(0.35);
+        assert_eq!((mixed.len(), seg), (3300, vec![(1, 650), (2, 1000)]));
+        assert!(mixed.iter().all(|x| x.abs() <= 0.5));
+        assert!((mixed[(650 + 175) * 2]).abs() < 0.01, "even in the middle");
+        // Longer than the first song: the second simply starts with it.
+        let (all, seg) = overlap(5.0);
+        assert_eq!((all.len(), seg), (2000, vec![(1, 0), (2, 1000)]));
     }
 }

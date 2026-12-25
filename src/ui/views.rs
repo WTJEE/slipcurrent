@@ -8,18 +8,21 @@ use super::icons::icon;
 use super::*;
 use crate::audio::dsp::EQ_FREQS;
 use crate::downloads::JobState;
-use crate::glass::{MENU, slab};
+use crate::glass::{MENU, Pane, pane, slab};
 
 const TEXT: f32 = 0.95;
 const SOFT: f32 = 0.66;
 const FAINT: f32 = 0.50;
-const CORNER: f32 = 10.0;
+const CORNER: f32 = 12.0;
+/// Corners of the two glass bars.
+const ROUND: f32 = 26.0;
 const GAP: f32 = 18.0;
 /// Between the panels, and from them to the edge of the window.
-const SEAM: f32 = 10.0;
+const SEAM: f32 = 12.0;
 /// From the edge of the middle panel to what is in it.
 const PAD: f32 = 28.0;
-const ROW: f32 = 56.0;
+const ROW: f32 = 58.0;
+const FADES: [(&str, f64); 4] = [("Off", 0.0), ("3 s", 3.0), ("6 s", 6.0), ("12 s", 12.0)];
 
 fn ink(a: f32) -> Hsla {
     white().opacity(a)
@@ -109,7 +112,7 @@ fn pill(id: impl Into<ElementId>, name: Option<&str>, label: impl Into<SharedStr
         .text_size(px(13.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
-        .map(|d| if strong { d.bg(polish(0xffffff, 0xc4c6ce)).hover(|s| s.bg(polish(0xffffff, 0xe6e8ee))) } else { d.relative().bg(polish(0x35353b, 0x222226)).border_1().border_color(ink(0.09)).child(gleam(0.26)).hover(|s| s.bg(polish(0x46464e, 0x2e2e34))) })
+        .map(|d| if strong { d.bg(rgb(0xf2f2f4)).hover(|s| s.bg(white())) } else { d.bg(ink(0.09)).hover(|s| s.bg(ink(0.15))) })
         .children(name.map(|n| icon(n, 16., fg)))
         .child(label.into())
 }
@@ -163,34 +166,44 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
-/// The colour at the foot of the panels around the black middle.
-fn panel() -> Hsla {
-    rgb(0x0e0e10).into()
+/// The one piece of glass above the content and the one below it. Everything else lies on plain black.
+fn glass_bar(radius: f32) -> Div {
+    div().relative().rounded(px(radius)).child(pane(Pane::Panel, radius))
 }
 
-/// Lit from above, like polished metal.
-fn polish(top: u32, foot: u32) -> Background {
-    linear_gradient(180., linear_color_stop(rgb(top), 0.), linear_color_stop(rgb(foot), 1.))
+/// A quiet field for the few things that need one.
+pub(super) fn sheet() -> Div {
+    div().relative().rounded(px(20.)).bg(ink(0.055))
 }
 
-/// Things that lie on a panel or on the black middle.
-pub(super) fn card() -> Background {
-    polish(0x27272c, 0x17171a)
+/// Stands in for a cover where there is a list but no artwork, in the colour of the song.
+pub(super) fn mark(name: &str, size_px: f32, radius: f32, accent: Hsla) -> Div {
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radius))
+        .bg(linear_gradient(160., linear_color_stop(accent.opacity(0.30), 0.), linear_color_stop(accent.opacity(0.08), 1.)))
+        .child(icon(name, size_px * 0.42, accent))
 }
 
-pub(super) fn card_lit() -> Background {
-    polish(0x36363d, 0x222227)
+/// A hairline between two columns that fades out at both ends.
+fn seam() -> Div {
+    let half = |a: f32, b: f32| div().flex_1().w_full().bg(linear_gradient(180., linear_color_stop(ink(a), 0.), linear_color_stop(ink(b), 1.)));
+    div().absolute().top_0().w(px(1.)).h_full().flex().flex_col().child(half(0.0, 0.13)).child(half(0.13, 0.0))
 }
 
-/// The edge of a thing where the light from above catches it.
-pub(super) fn gleam(strong: f32) -> Div {
-    let half = |a: f32, b: f32| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(white().opacity(a), 0.), linear_color_stop(white().opacity(b), 1.)));
-    div().absolute().top_0().left(px(14.)).right(px(14.)).h(px(1.)).flex().child(half(0.0, strong)).child(half(strong, 0.0))
+/// The line below a row, starting where its text does.
+pub(super) fn rule(left: f32) -> Div {
+    div().absolute().bottom_0().left(px(left)).right(px(10.)).h(px(1.)).bg(ink(0.055))
 }
 
-/// A polished panel. Only things that float over content are glass.
-fn surface() -> Div {
-    div().relative().rounded(px(16.)).bg(polish(0x1f1f23, 0x0e0e10)).border_1().border_color(ink(0.08)).child(gleam(0.34))
+/// Lets content go under before it reaches the edge.
+fn shade(top: bool, high: f32) -> Div {
+    let d = div().absolute().left_0().w_full().h(px(high)).bg(linear_gradient(if top { 180. } else { 0. }, linear_color_stop(black(), 0.), linear_color_stop(black().opacity(0.), 1.)));
+    if top { d.top_0() } else { d.bottom_0() }
 }
 
 /// Names of the columns above a list of songs.
@@ -202,8 +215,6 @@ fn columns(album: bool, end: f32) -> Div {
         .flex()
         .items_center()
         .gap(px(12.))
-        .border_b_1()
-        .border_color(ink(0.07))
         .text_size(px(12.))
         .text_color(ink(FAINT))
         .child(div().w(px(24.)).flex_none().flex().justify_center().child("#"))
@@ -262,7 +273,7 @@ enum Item {
 }
 
 fn heading(s: impl Into<SharedString>) -> Div {
-    div().flex_none().text_size(px(40.)).line_height(px(50.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).truncate().child(s.into())
+    div().flex_none().text_size(px(40.)).line_height(px(50.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).truncate().child(s.into())
 }
 
 fn section(s: impl Into<SharedString>) -> Div {
@@ -281,9 +292,7 @@ fn field(input: &Entity<TextInput>) -> Div {
         .items_center()
         .gap(px(10.))
         .rounded_full()
-        .bg(ink(0.05))
-        .border_1()
-        .border_color(ink(0.14))
+        .bg(ink(0.07))
         .text_size(px(14.5))
         .text_color(ink(TEXT))
         .child(div().flex_1().min_w_0().child(input.clone()))
@@ -299,8 +308,8 @@ fn switch(id: &'static str, on: bool) -> Stateful<Div> {
         .flex()
         .rounded_full()
         .cursor_pointer()
-        .bg(if on { rgb(0x2fc658).into() } else { ink(0.16) })
-        .child(div().w(px(24.)).h(px(20.)).rounded_full().bg(white()).shadow_sm().with_spring((id, 1usize), spring().to(on), |d, p| d.ml(px(14.0 * p.0))))
+        .bg(ink(if on { 0.92 } else { 0.16 }))
+        .child(div().w(px(24.)).h(px(20.)).rounded_full().bg(if on { black() } else { white() }).with_spring((id, 1usize), spring().to(on), |d, p| d.ml(px(14.0 * p.0))))
 }
 
 /// Hour of the day where the user is.
@@ -343,26 +352,20 @@ impl Shell {
 
     // ---- top bar -------------------------------------------------------------
 
-    /// A rounded holder for a few controls.
-    fn chip() -> Div {
-        div().relative().h(px(42.)).flex_none().rounded_full().bg(card()).border_1().border_color(ink(0.07)).child(gleam(0.28))
-    }
-
-    fn top_bar(&self, cx: &mut Cx) -> Div {
-        let (soft, accent) = (ink(0.82), self.accent());
+    fn top_bar(&self, middle: f32, cx: &mut Cx) -> Div {
+        let (soft, accent) = (ink(0.72), self.accent());
         let tint = |v: &View| if self.view == *v { accent } else { soft };
         let busy = self.downloads.active();
         let typed = !self.search.read(cx).text().is_empty();
         let focus = self.search.read(cx).focus.clone();
         div()
-            .h(px(42.))
+            .h(px(46.))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(12.))
             .child(
                 div()
-                    .w(px(self.side_w.0 - 12.0 + SEAM))
+                    .w(px(self.side_w.0 + SEAM))
                     .h_full()
                     .pl(px(12.))
                     .flex_none()
@@ -371,48 +374,41 @@ impl Shell {
                     .gap(px(10.))
                     .window_control_area(WindowControlArea::Drag)
                     .child(icon("wave", 22., accent))
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Slipcurrent")),
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Slipcurrent")),
             )
-            .child(Self::chip().w(px(42.)).child(
-                div().relative().size_full().flex().items_center().justify_center().child(
-                    icon_btn("back", "back", "Back", ink(if self.history.is_empty() { 0.3 } else { 0.9 })).on_click(cx.listener(|this, _, _, cx| this.back(cx))),
-                ),
-            ))
             .child(
-                Self::chip().w(px(400.)).flex_shrink(1.).min_w(px(160.)).child(
+                glass_bar(23.).w(px(middle)).flex_shrink(1.).min_w_0().h_full().child(
                     div()
-                        .id("search-box")
                         .relative()
                         .size_full()
-                        .pl(px(15.))
-                        .pr(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_size(px(14.))
-                        .cursor_text()
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
-                        .child(icon("search", 17., ink(SOFT)))
-                        .child(div().flex_1().min_w_0().child(self.search.clone()))
-                        .when(typed, |d| {
-                            d.child(icon_btn("clear-search", "close", "Clear", ink(SOFT)).on_click(cx.listener(|this, _, _, cx| {
-                                this.search.update(cx, |i, cx| i.set_text("", cx));
-                                this.run_search(cx);
-                                this.refresh_list(cx);
-                            })))
-                        }),
-                ),
-            )
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(
-                Self::chip().child(
-                    div()
-                        .relative()
-                        .h_full()
-                        .px(px(5.))
+                        .px(px(6.))
                         .flex()
                         .items_center()
                         .gap(px(2.))
+                        .child(icon_btn("back", "back", "Back", ink(if self.history.is_empty() { 0.22 } else { 0.9 })).on_click(cx.listener(|this, _, _, cx| this.back(cx))))
+                        .child(
+                            div()
+                                .id("search-box")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .pl(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .text_size(px(14.))
+                                .cursor_text()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| w.focus(&focus, cx))
+                                .child(icon("search", 17., ink(SOFT)))
+                                .child(div().flex_1().min_w_0().child(self.search.clone()))
+                                .when(typed, |d| {
+                                    d.child(icon_btn("clear-search", "close", "Clear", ink(SOFT)).on_click(cx.listener(|this, _, _, cx| {
+                                        this.search.update(cx, |i, cx| i.set_text("", cx));
+                                        this.run_search(cx);
+                                        this.refresh_list(cx);
+                                    })))
+                                }),
+                        )
                         .child(
                             div()
                                 .relative()
@@ -423,6 +419,7 @@ impl Shell {
                         .child(icon_btn("n-set", "settings", "Settings", tint(&View::Settings)).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx)))),
                 ),
             )
+            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(self.window_buttons())
     }
 
@@ -442,38 +439,23 @@ impl Shell {
             .cursor_pointer()
             .text_size(px(14.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(ink(if on { TEXT } else { 0.72 }))
-            .map(|d| if on { d.bg(ink(0.09)) } else { d.hover(|s| s.bg(ink(0.05))) })
-            .child(icon(name, 19., if on { self.accent() } else { ink(0.72) }))
+            .text_color(ink(if on { TEXT } else { 0.60 }))
+            .when(!on, |d| d.hover(|s| s.text_color(ink(TEXT))))
+            .child(icon(name, 19., if on { self.accent() } else { ink(0.60) }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
     }
 
     /// A row of choices of equal width. The highlight slides to the chosen one.
-    fn segmented(id: &'static str, w: f32, items: Vec<&'static str>, on: Option<usize>, cx: &mut Cx, f: impl Fn(&mut Shell, usize, &mut Cx) + Clone + 'static) -> Div {
-        const H: f32 = 30.0;
+    fn segmented(accent: Hsla, id: &'static str, w: f32, items: Vec<&'static str>, on: Option<usize>, cx: &mut Cx, f: impl Fn(&mut Shell, usize, &mut Cx) + Clone + 'static) -> Div {
+        const H: f32 = 34.0;
+        const LIGHT: f32 = 18.0;
         div()
             .relative()
             .flex_none()
-            .w(px(w * items.len() as f32 + 6.0))
-            .h(px(H + 6.0))
-            .p(px(2.))
-            .rounded_full()
-            .bg(rgba(0x00000066))
-            .border_1()
-            .border_color(ink(0.07))
-            .children(on.map(|on| {
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .w(px(w))
-                    .h(px(H))
-                    .rounded_full()
-                    .bg(polish(0xffffff, 0xc4c6ce))
-                    .shadow_sm()
-                    .with_spring((id, 1000usize), spring().to(px(2.0 + w * on as f32)), |d, x| d.left(x))
-            }))
-            .child(div().relative().flex().children(items.into_iter().enumerate().map(|(i, label)| {
+            .w(px(w * items.len() as f32))
+            .h(px(H))
+            .child(div().flex().children(items.into_iter().enumerate().map(|(i, label)| {
                 let f = f.clone();
                 div()
                     .id((id, i))
@@ -483,17 +465,28 @@ impl Shell {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .map(|d| if on == Some(i) { d.text_color(black().opacity(0.88)) } else { d.text_color(ink(0.74)).hover(|s| s.text_color(ink(TEXT))) })
+                    .map(|d| if on == Some(i) { d.text_color(ink(TEXT)) } else { d.text_color(ink(0.52)).hover(|s| s.text_color(ink(0.85))) })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         f(this, i, cx);
                         cx.notify();
                     }))
             })))
+            // A small light below the choice, sliding along to the next one.
+            .children(on.map(|on| {
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .w(px(LIGHT))
+                    .h(px(3.))
+                    .rounded_full()
+                    .bg(accent)
+                    .shadow(vec![BoxShadow { color: accent.opacity(0.75), offset: point(px(0.), px(0.)), blur_radius: px(10.), spread_radius: px(1.), inset: false }])
+                    .with_spring((id, 1000usize), spring().to(px(w * on as f32 + (w - LIGHT) / 2.0)), |d, x| d.left(x))
+            }))
     }
 
     /// One of a set of choices.
@@ -510,8 +503,8 @@ impl Shell {
             .cursor_pointer()
             .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if on { black().opacity(0.88) } else { ink(0.86) })
-            .map(|d| if on { d.bg(rgb(0xe9ebf0)) } else { d.bg(ink(0.07)).hover(|s| s.bg(ink(0.12))) })
+            .text_color(ink(if on { TEXT } else { 0.62 }))
+            .map(|d| if on { d.bg(ink(0.16)) } else { d.bg(ink(0.05)).hover(|s| s.bg(ink(0.10))) })
             .child(label)
     }
 
@@ -548,15 +541,14 @@ impl Shell {
 
     fn sidebar(&self, cx: &mut Cx) -> Div {
         let items = Rc::new(self.shelf_items());
-        let w = ((self.side_w.0 - 22.0 - 6.0) / 3.0).floor();
+        let w = ((self.side_w.0 - 20.0) / 3.0).floor();
         let on = match self.shelf {
             Shelf::Playlists => 0,
             Shelf::Albums => 1,
             Shelf::Artists => 2,
         };
         let empty = if self.sp.connected() { "Albums you save on Spotify and music from your computer show up here." } else { "Music from your computer will show up here." };
-        let floor = panel();
-        surface().w(px(self.side_w.0)).flex_none().h_full().p(px(10.)).pb_0().flex().flex_col().gap(px(2.))
+        div().relative().w(px(self.side_w.0)).flex_none().h_full().px(px(10.)).pt(px(8.)).flex().flex_col().gap(px(2.)).child(seam().right_0())
             .child(self.nav_item(0, "home", "Home", View::Home, cx))
             .child(self.nav_item(1, "search", "Search", View::Search, cx))
             .when(!self.sp.connected() || self.sp.unfinished(self.state.spotify_player), |d| {
@@ -574,7 +566,7 @@ impl Shell {
                     .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(ink(SOFT)).child("Library"))
                     .child(icon_btn("new-pl", "plus", "New playlist on this computer", ink(0.7)).on_click(cx.listener(|this, _, w, cx| this.open_dialog(Dialog::NewPlaylist(vec![]), w, cx)))),
             )
-            .child(Self::segmented("shelf", w, vec!["Playlists", "Albums", "Artists"], Some(on), cx, |this, i, _| {
+            .child(Self::segmented(self.accent(), "shelf", w, vec!["Playlists", "Albums", "Artists"], Some(on), cx, |this, i, _| {
                 this.shelf = [Shelf::Playlists, Shelf::Albums, Shelf::Artists][i];
             }).mb(px(8.)))
             .when(items.is_empty(), |d| {
@@ -598,29 +590,20 @@ impl Shell {
                         .size_full()
                         .pb(px(20.)),
                     )
-                    .child(div().absolute().bottom_0().left_0().w_full().h(px(28.)).bg(linear_gradient(0., linear_color_stop(floor, 0.), linear_color_stop(floor.opacity(0.), 1.)))),
+                    .child(shade(false, 34.)),
             )
     }
 
     fn shelf_row(&mut self, i: usize, item: Item, cx: &mut Cx) -> Option<AnyElement> {
-        let symbol = |name: &str, a: u32, b: u32| {
-            div()
-                .size(px(42.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.))
-                .bg(linear_gradient(145., linear_color_stop(rgb(a), 0.), linear_color_stop(rgb(b), 1.)))
-                .child(icon(name, 19., white()))
-        };
+        let accent = self.accent();
+        let symbol = |name: &str| mark(name, 42., 8., accent);
         let (pic, title, sub, to) = match item {
             Item::Head(t) => {
                 return Some(div().h(px(54.)).px(px(12.)).pb(px(8.)).flex().items_end().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(ink(SOFT)).child(t).into_any_element());
             }
             Item::SpLiked => {
                 let n = self.sp.lib.liked as usize;
-                (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), if n > 0 { songs(n) } else { "Spotify".into() }, View::SpotifyList(crate::spotify::List::liked()))
+                (symbol("heart-on"), "Liked songs".to_string(), if n > 0 { songs(n) } else { "Spotify".into() }, View::SpotifyList(crate::spotify::List::liked()))
             }
             Item::Sp(l) if l.is_artist() => (monogram(&l.title, 42.), l.title.clone(), "Artist".into(), View::SpotifyList(l)),
             Item::Sp(l) => {
@@ -631,15 +614,15 @@ impl Shell {
                 };
                 (art(self.cover(l.cover.as_deref()), &l.id, 42., 4., false), l.title.clone(), sub, View::SpotifyList(l))
             }
-            Item::Liked => (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), songs(self.state.liked.len()), View::Liked),
-            Item::Files => (symbol("songs", 0x1f6fe5, 0x3cc3d8), "Local files".into(), songs(self.lib.len()), View::Songs),
+            Item::Liked => (symbol("heart-on"), "Liked songs".to_string(), songs(self.state.liked.len()), View::Liked),
+            Item::Files => (symbol("songs"), "Local files".into(), songs(self.lib.len()), View::Songs),
             Item::Playlist(i) => {
                 let p = self.state.playlists.get(i)?;
                 let (id, name, n) = (p.id, p.name.clone(), p.tracks.len());
                 let first = p.tracks.first().map(|t| (t.cover.clone(), t.album_key()));
                 let pic = match first {
                     Some((c, key)) => art(self.cover(c.as_deref()), &key, 42., 8., false),
-                    None => symbol("list", 0x4a5264, 0x333a48),
+                    None => symbol("list"),
                 };
                 (pic, name, songs(n), View::Playlist(id))
             }
@@ -667,7 +650,7 @@ impl Shell {
                 .gap(px(11.))
                 .rounded(px(12.))
                 .cursor_pointer()
-                .map(|d| if on { d.bg(ink(0.09)) } else { d.hover(|s| s.bg(ink(0.05))) })
+                .hover(|s| s.bg(ink(0.05)))
                 .child(pic)
                 .child(two_lines(title, sub, if on { self.accent() } else { ink(TEXT) }))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
@@ -720,7 +703,9 @@ impl Shell {
             .gap(px(12.))
             .rounded(px(CORNER))
             .cursor_pointer()
-            .map(|d| if current { d.bg(ink(0.05)) } else { d.hover(|s| s.bg(ink(0.05))) })
+            .relative()
+            .child(rule(if numbered { 46. } else { 100. }))
+            .hover(|s| s.bg(ink(0.05)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.current.as_ref().is_some_and(|c| c.id == t1.id) && !this.restored {
                     this.sp_leave();
@@ -1084,7 +1069,7 @@ impl Shell {
                 .flex_none()
                 .flex()
                 .items_end()
-                .child(div().text_size(px((self.page_w / 13.).clamp(40., 60.))).line_height(relative(1.0)).font_weight(FontWeight::BOLD).text_color(white()).child(hello)),
+                .child(div().text_size(px((self.page_w / 13.).clamp(40., 60.))).line_height(relative(1.0)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(hello)),
         );
 
         if self.sp.connected() {
@@ -1104,22 +1089,16 @@ impl Shell {
                     let on = self.current.as_ref().is_some_and(|c| c.id == t.id);
                     let color = if on { self.accent() } else { ink(TEXT) };
                     div()
+                        .rounded(px(CORNER))
                         .id(("recent", i))
                         .w(px(w))
                         .h(px(56.))
                         .pr(px(12.))
                         .flex()
                         .items_center()
-                        .pl(px(7.))
                         .gap(px(12.))
-                        .relative()
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(ink(0.06))
-                        .child(gleam(0.22))
-                        .bg(card())
                         .cursor_pointer()
-                        .hover(|s| s.bg(card_lit()))
+                        .hover(|s| s.opacity(0.8))
                         .child(art(cover, &t.album_key(), 42., 6., false))
                         .child(two_lines(t.title.clone(), t.artist.clone(), color))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1205,7 +1184,7 @@ impl Shell {
         }
         let on = tabs.iter().position(|t| t.1 == self.tab);
         let which: Vec<Tab> = tabs.iter().map(|t| t.1).collect();
-        let head = div().flex().flex_none().child(Self::segmented("tab", 96., tabs.iter().map(|t| t.0).collect(), on, cx, move |this, i, cx| {
+        let head = div().flex().flex_none().child(Self::segmented(self.accent(), "tab", 96., tabs.iter().map(|t| t.0).collect(), on, cx, move |this, i, cx| {
             this.tab = which[i];
             this.run_search(cx);
             this.refresh_list(cx);
@@ -1418,7 +1397,7 @@ impl Shell {
 
     // ---- sound -----------------------------------------------------------
 
-    fn option(&self, title: &'static str, text: &'static str, sw: impl IntoElement) -> Div {
+    fn option(&self, title: impl Into<SharedString>, text: &'static str, sw: impl IntoElement) -> Div {
         div()
             .flex()
             .items_center()
@@ -1427,7 +1406,7 @@ impl Shell {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(title))
+                    .child(div().text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(title.into()))
                     .child(note(text)),
             )
             .child(sw)
@@ -1440,9 +1419,7 @@ impl Shell {
             div()
                 .flex_1()
                 .min_w_0()
-                .p(px(16.))
-                .rounded(px(18.))
-                .relative().bg(card()).border_1().border_color(ink(0.06)).child(gleam(0.22))
+                .pr(px(16.))
                 .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(label))
                 .child(div().mt(px(3.)).text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(ink(TEXT)).child(value))
         };
@@ -1481,11 +1458,15 @@ impl Shell {
             work.push(format!("Converted to {}", khz(p.rate)));
         }
         for (on, name) in [
+            (dsp.correction().is_some(), "headphones"),
             (dsp.eq_active(), "tone"),
             (dsp.width > 0.0, "width"),
             (dsp.boost > 0.0, "loudness"),
             (dsp.crossfeed, "crossfeed"),
-            (dsp.replay_gain, "ReplayGain"),
+            (dsp.replay_gain, "levelling"),
+            (dsp.crossfade > 0.0, "crossfade"),
+            (dsp.full && dsp.volume_gain() != 1.0, "fuller quiet"),
+            (dsp.balance != 0.0, "balance"),
             (dsp.volume_gain() != 1.0, "volume"),
         ] {
             if on {
@@ -1521,14 +1502,15 @@ impl Shell {
         let db = |v: f64| if v == 0.0 { "0 dB".to_string() } else { format!("{v:+.1} dB") };
         let pct = |v: f64| if v == 0.0 { "Off".to_string() } else { format!("{:.0}%", v * 100.0) };
         let knobs = [
-            ("Bass", (d.tone[0] / 16.0 + 0.5) as f32, db(d.tone[0]), 0x3b82f6),
-            ("Vocals", (d.tone[1] / 16.0 + 0.5) as f32, db(d.tone[1]), 0x34c759),
-            ("Treble", (d.tone[2] / 16.0 + 0.5) as f32, db(d.tone[2]), 0xffc53d),
-            ("Width", d.width as f32, pct(d.width), 0xff8a3d),
-            ("Loudness", d.boost as f32, pct(d.boost), 0xff5147),
+            ("Bass", (d.tone[0] / 16.0 + 0.5) as f32, db(d.tone[0])),
+            ("Vocals", (d.tone[1] / 16.0 + 0.5) as f32, db(d.tone[1])),
+            ("Treble", (d.tone[2] / 16.0 + 0.5) as f32, db(d.tone[2])),
+            ("Width", d.width as f32, pct(d.width)),
+            ("Loudness", d.boost as f32, pct(d.boost)),
         ];
+        let accent = self.accent();
         const TALL: f32 = 168.0;
-        let knobs = knobs.into_iter().enumerate().map(|(i, (name, level, value, color))| {
+        let knobs = knobs.into_iter().enumerate().map(|(i, (name, level, value))| {
             div()
                 .flex()
                 .flex_col()
@@ -1554,7 +1536,7 @@ impl Shell {
                                 .left_0()
                                 .w_full()
                                 .rounded(px(24.))
-                                .bg(rgb(color))
+                                .bg(linear_gradient(180., linear_color_stop(accent, 0.), linear_color_stop(accent.opacity(0.35), 1.)))
                                 .with_spring(("tone-fill", i), spring().to(level.clamp(0.0, 1.0)).with_epsilon(0.001), |d, v| d.h(px(TALL * v.clamp(0.0, 1.0)))),
                         )
                         // Tone controls rest in the middle.
@@ -1600,6 +1582,32 @@ impl Shell {
             .gap(px(18.))
             .child(div().flex().flex_wrap().gap(px(8.)).children(mixes))
             .child(div().flex().gap(px(14.)).children(knobs))
+    }
+
+    fn balance(&self, cx: &mut Cx) -> Div {
+        let b = self.state.dsp.balance as f32;
+        let text = if b == 0.0 { "Centre".to_string() } else { format!("{} {:.0}%", if b < 0.0 { "Left" } else { "Right" }, b.abs() * 100.0) };
+        div().flex().flex_none().items_center().gap(px(14.)).child(div().w(px(74.)).flex().justify_end().text_size(px(12.5)).text_color(ink(SOFT)).child(text)).child(
+            div()
+                .id("balance")
+                .relative()
+                .w(px(170.))
+                .h(px(28.))
+                .cursor_pointer()
+                .child(self.measure(Drag::Balance))
+                .child(div().absolute().top(px(12.)).w_full().h(px(4.)).rounded_full().bg(ink(0.14)))
+                .child(div().absolute().top(px(12.)).h(px(4.)).rounded_full().bg(self.accent()).left(relative(0.5 + b.min(0.0) / 2.0)).w(relative(b.abs() / 2.0)))
+                .child(div().absolute().top(px(7.)).left(relative(0.5 + b / 2.0)).ml(px(-7.)).size(px(14.)).rounded_full().bg(white()))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.state.dsp.balance = 0.0;
+                        this.push_dsp();
+                        cx.notify();
+                    } else {
+                        this.start_drag(Drag::Balance, e.position, cx)
+                    }
+                })),
+        )
     }
 
     fn sound_page(&mut self, cx: &mut Cx) -> AnyElement {
@@ -1709,7 +1717,7 @@ impl Shell {
                         .child(choice(
                             "Quality",
                             "The most Spotify may send. A change interrupts the song for a moment.",
-                            Self::segmented("sp-quality", 86., crate::soloist::QUALITY.iter().map(|q| q.0).collect(), Some(q), cx, |this, i, _| {
+                            Self::segmented(self.accent(), "sp-quality", 86., crate::soloist::QUALITY.iter().map(|q| q.0).collect(), Some(q), cx, |this, i, _| {
                                 if this.state.spotify_quality != i {
                                     this.state.spotify_quality = i;
                                     this.dirty = true;
@@ -1720,7 +1728,7 @@ impl Shell {
                         .child(choice(
                             "Volume levelling",
                             "Plays every song about equally loud. Loud is the strongest, Off leaves songs as they are.",
-                            Self::segmented("sp-loud", 86., crate::soloist::LOUDNESS.iter().map(|l| l.0).collect(), Some(l), cx, |this, i, _| {
+                            Self::segmented(self.accent(), "sp-loud", 86., crate::soloist::LOUDNESS.iter().map(|l| l.0).collect(), Some(l), cx, |this, i, _| {
                                 if this.state.spotify_loudness != i {
                                     this.state.spotify_loudness = i;
                                     this.dirty = true;
@@ -1764,25 +1772,70 @@ impl Shell {
                     .child(div().flex().flex_col().gap(px(2.)).children(devices)),
             )
             .child(
-                group("Fine tuning")
+                group("Headphones")
                     .child(self.option(
-                        "Volume levelling for files",
-                        "Uses ReplayGain tags in your files, without compressing dynamics.",
-                        switch("sw-rg", dsp.replay_gain).on_click(cx.listener(|this, _, _, cx| {
-                            this.state.dsp.replay_gain ^= true;
-                            this.push_dsp();
-                            cx.notify();
-                        })),
+                        dsp.phones.as_ref().map_or("Correction for your headphones".to_string(), |p| p.name.clone()),
+                        "Evens out what your model gets wrong. Find it on autoeq.app, choose Equalizer APO parametric EQ, download the file and load it here.",
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(pill("hp-web", None, "autoeq.app", false).on_click(cx.listener(|_, _, _, cx| cx.open_url("https://autoeq.app"))))
+                            .child(pill("hp-load", None, if dsp.phones.is_some() { "Change" } else { "Load file" }, false).on_click(cx.listener(|this, _, _, cx| this.pick_phones(cx))))
+                            .when(dsp.phones.is_some(), |d| {
+                                d.child(switch("sw-hp", dsp.phones_on).on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.dsp.phones_on ^= true;
+                                    this.push_dsp();
+                                    cx.notify();
+                                })))
+                            }),
                     ))
                     .child(self.option(
-                        "Headphone crossfeed",
+                        "Crossfeed",
                         "Blends a little of each channel into the other, as with speakers. Easier on the ears with wide old recordings.",
                         switch("sw-cf", dsp.crossfeed).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.crossfeed ^= true;
                             this.push_dsp();
                             cx.notify();
                         })),
+                    )),
+            )
+            .child(
+                group("Playback")
+                    .child(choice(
+                        "Crossfade",
+                        "Lets songs overlap. Albums still play without a gap.",
+                        Self::segmented(self.accent(), "xfade", 64., FADES.iter().map(|f| f.0).collect(), FADES.iter().position(|f| f.1 == dsp.crossfade), cx, |this, i, _| {
+                            this.state.dsp.crossfade = FADES[i].1;
+                            this.push_dsp();
+                            this.next = None;
+                            this.queue_next();
+                        }),
                     ))
+                    .child(self.option(
+                        "Volume levelling for files",
+                        "Plays every song about equally loud without squeezing its dynamics. Files without ReplayGain tags are measured in the background.",
+                        switch("sw-rg", dsp.replay_gain).on_click(cx.listener(|this, _, _, cx| {
+                            this.state.dsp.replay_gain ^= true;
+                            this.push_dsp();
+                            this.measure_loudness();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(self.option(
+                        "Fuller at low volume",
+                        "Ears lose bass and treble when music is quiet. This gives them back, more the lower you turn it.",
+                        switch("sw-full", dsp.full).on_click(cx.listener(|this, _, _, cx| {
+                            this.state.dsp.full ^= true;
+                            this.push_dsp();
+                            cx.notify();
+                        })),
+                    ))
+                    .child(self.option("Balance", "Double-click to centre.", self.balance(cx))),
+            )
+            .child(
+                group("Fine tuning")
                     .child(self.option(
                         "Ten-band equalizer",
                         "Adds to the sliders above, ±12 dB per band. Headroom is set automatically to avoid clipping.",
@@ -2015,7 +2068,9 @@ impl Shell {
                 .child(self.lyrics_view(16., cx))
                 .into_any_element(),
         };
-        surface()
+        div()
+            .relative()
+            .child(seam().left_0())
             .w(px(self.side_w.1))
             .flex_none()
             .h_full()
@@ -2028,7 +2083,8 @@ impl Shell {
                     .pb(px(14.))
                     .flex()
                     .flex_col()
-                    .child(body),
+                    .child(body)
+                    .child(shade(false, 40.)),
             )
     }
 
@@ -2041,7 +2097,9 @@ impl Shell {
         Some(
             div()
                 .id(("q", ix))
+                .relative()
                 .group("queue-row")
+                .when(!now, |d| d.child(rule(60.)))
                 .w_full()
                 .h(px(56.))
                 .px(px(8.))
@@ -2364,7 +2422,7 @@ impl Shell {
             .when(!sp, |d| d.child(self.side_btn("b-lyrics", "lyrics", "Lyrics", Side::Lyrics, cx)))
             .child(self.side_btn("b-queue", "queue", "Up next", Side::Queue, cx))
             .child(self.volume(cx));
-        surface().h(px(82.)).flex_none().child(
+        glass_bar(ROUND).h(px(82.)).flex_none().child(
             div()
                 .relative()
                 .size_full()
@@ -2386,20 +2444,26 @@ impl Shell {
         let sp = self.sp.front;
         let (a, b) = self.times();
         let playing = if sp { self.sp_playing() } else { self.status.playing };
-        let side = (height - 372.0).min(width * 0.42).clamp(200.0, 520.0);
+        let side = (height - 340.0).min(width * 0.42).clamp(220.0, 620.0);
         let facts = if c.album.is_empty() || c.album == c.title { c.artist.clone() } else { format!("{}  ·  {}", c.artist, c.album) };
         let track = self.current.clone().filter(|_| !sp);
         let get = track.as_ref().filter(|t| t.can_download() && self.downloaded(t).is_none()).cloned();
         let key = SharedString::from(format!("stage-{}", c.id));
 
-        let picture = art(c.cover.clone(), &c.key, side, if sp { 8. } else { 16. }, true).shadow_xl();
-        let picture = div().size(px(side)).flex_none().flex().items_center().justify_center().child(if sp {
-            // Spotify's artwork is shown as it is, without moving it.
-            picture.into_any_element()
+        // A lens of glass around the cover. The light around it is drawn by the frame.
+        let lens = (side / waves::HALO).round();
+        let cover = if sp {
+            // Spotify's artwork is shown whole and is never moved.
+            let s = (lens * 0.58).round();
+            art(c.cover.clone(), &c.key, s, 8., true).into_any_element()
         } else {
             // The cover leans back while the music is paused.
-            picture.with_spring("stage-art", spring().to(playing), move |d, p| d.size(px(side * (0.88 + 0.12 * p.0)))).into_any_element()
-        });
+            let s = lens * 0.70;
+            art(c.cover.clone(), &c.key, s, s / 2.0, true).with_spring("stage-art", spring().to(playing), move |d, p| d.size(px(s * (0.92 + 0.08 * p.0)))).into_any_element()
+        };
+        let picture = div().size(px(side)).flex_none().flex().items_center().justify_center().child(
+            div().relative().size(px(lens)).flex_none().flex().items_center().justify_center().child(self.measure(Drag::Lens)).child(pane(Pane::Lens, lens / 2.0)).child(cover),
+        );
         let words = div()
             .relative()
             .flex_1()
@@ -2408,7 +2472,7 @@ impl Shell {
             .child(div().text_size(px(15.)).line_height(px(22.)).text_color(ink(0.72)).truncate().child(facts));
         let time = |s: String| div().flex_none().child(s);
         let player = div()
-            .w(px(side.max(360.0)))
+            .w(px((side / waves::HALO).max(380.0)))
             .flex_none()
             .flex()
             .flex_col()
@@ -2417,7 +2481,7 @@ impl Shell {
             .child(
                 div()
                     .w_full()
-                    .mt(px(22.))
+                    .mt(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -2437,7 +2501,7 @@ impl Shell {
             if sp {
                 return d.child(section("Up next")).child(div().flex_1()).children(self.sp_link_now(cx));
             }
-            d.child(Self::segmented("stage", 104., vec!["Up next", "Lyrics"], Some(words_on as usize), cx, |this, i, _| this.stage_lyrics = i == 1))
+            d.child(Self::segmented(self.accent(), "stage", 104., vec!["Up next", "Lyrics"], Some(words_on as usize), cx, |this, i, _| this.stage_lyrics = i == 1))
         });
         let pos = self.state.queue_pos;
         let left = self.state.queue.len().saturating_sub(pos + 1);
@@ -2457,7 +2521,7 @@ impl Shell {
             .min_h_0()
             .into_any_element()
         };
-        let panel = surface().flex_1().min_w_0().max_w(px(470.)).h(relative(0.94)).p(px(16.)).flex().flex_col().overflow_hidden().child(tabs).child(body);
+        let panel = div().flex_1().min_w_0().max_w(px(440.)).h(relative(0.92)).flex().flex_col().overflow_hidden().child(tabs).child(body);
 
         div()
             .relative()
@@ -2617,7 +2681,7 @@ impl Render for Shell {
         let middle = vw - SEAM * 3.0 - self.side_w.0 - if side.is_some() { self.side_w.1 + SEAM } else { 0.0 };
         self.page_w = middle - PAD * 2.0 - 2.0;
         let scale = window.scale_factor();
-        let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 42.0);
+        let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 46.0);
         (self.stage, self.room) = if full {
             (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, cloud: (0.0, 0.0) })
         } else {
@@ -2626,7 +2690,6 @@ impl Render for Shell {
             let high = vh - y - SEAM * 2.0 - 82.0;
             (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, cloud: (middle - PAD - r * 1.5, r) })
         };
-        let floor = black();
 
         let body = if full {
             let np = self.now_playing(vw, vh, cx);
@@ -2640,7 +2703,7 @@ impl Render for Shell {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .child(Self::chip().w(px(42.)).child(div().relative().size_full().flex().items_center().justify_center().child(
+                        .child(div().size(px(42.)).flex().items_center().justify_center().child(div().child(
                             icon_btn("back", "down", "Close full view", ink(0.9)).on_click(cx.listener(|this, _, _, cx| if this.history.is_empty() { this.go(View::Home, cx) } else { this.back(cx) })),
                         )))
                         .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
@@ -2655,17 +2718,15 @@ impl Render for Shell {
                 .flex()
                 .flex_col()
                 .gap(px(SEAM))
-                .child(self.top_bar(cx))
+                .child(self.top_bar(middle, cx))
                 .child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .child(self.sidebar(cx))
-                        // The content lies on the background itself; only what floats above it is glass.
-                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().rounded(px(16.)).border_1().border_color(ink(0.12)).child(gleam(0.30)).child(page).child(
-                            div().absolute().bottom_0().left_0().w_full().h(px(28.)).bg(linear_gradient(0., linear_color_stop(floor, 0.), linear_color_stop(floor.opacity(0.), 1.))),
-                        ))
+                        // The content lies on black itself; only the bars above and below it are glass.
+                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().child(page).child(shade(true, if self.view == View::Home { 26. } else { 0. })).child(shade(false, 40.)))
                         .children(panel),
                 )
                 .child(self.capsule(vw > 1180.0, cx))
@@ -2709,12 +2770,15 @@ impl Render for Shell {
 /// and the wave on the progress line. Only what moves is drawn anew.
 pub struct Frame {
     shell: Entity<Shell>,
+    /// The light, what it was made for, and the one it replaces.
+    floor: Option<(Arc<RenderImage>, (u32, u32, u32))>,
+    before: Option<(Arc<RenderImage>, Instant)>,
 }
 
 impl Frame {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let id = cx.entity_id();
-        Self { shell: cx.new(|cx| Shell::new(id, window, cx)) }
+        Self { shell: cx.new(|cx| Shell::new(id, window, cx)), floor: None, before: None }
     }
 }
 
@@ -2728,7 +2792,33 @@ impl Render for Frame {
             .inset_0()
             .size_full()
         };
-        let (hills, line, time) = self.shell.update(cx, |s, _| {
+        // The light changes only with the song and the size of the window.
+        let view = window.viewport_size();
+        let scale = window.scale_factor();
+        let (generation, palette) = { let g = self.shell.read(cx).glass.borrow(); (g.generation(), g.palette()) };
+        let key = (generation, (f32::from(view.width) * scale).round().max(1.0) as u32, (f32::from(view.height) * scale).round().max(1.0) as u32);
+        const FADE: f32 = 0.7;
+        if self.floor.as_ref().is_none_or(|f| f.1 != key) {
+            let new = crate::glass::floor(&palette, key.1, key.2);
+            if let Some((old, was)) = self.floor.replace((new, key)) {
+                let gone = if was.0 != key.0 { self.before.replace((old, Instant::now())).map(|b| b.0) } else { Some(old) };
+                if let Some(gone) = gone {
+                    window.drop_image(gone).ok();
+                }
+            }
+        }
+        let fade = self.before.as_ref().map(|b| (b.1.elapsed().as_secs_f32() / FADE).min(1.0));
+        if fade == Some(1.0) && let Some((old, _)) = self.before.take() {
+            window.drop_image(old).ok();
+        } else if fade.is_some() {
+            window.request_animation_frame();
+        }
+        let all = Bounds::new(point(px(0.), px(0.)), view);
+        // Colour is for the player. The library stays on plain black.
+        let full = self.shell.read(cx).view == View::NowPlaying;
+        let floor = self.floor.as_ref().filter(|_| full).map(|f| picture(f.0.clone(), all, all));
+        let before = self.before.as_ref().filter(|_| full).zip(fade).map(|(b, k)| div().absolute().inset_0().size_full().opacity(1.0 - k * k * (3.0 - 2.0 * k)).child(picture(b.0.clone(), all, all)));
+        let (hills, line, ring, time) = self.shell.update(cx, |s, _| {
             s.seen = true;
             for old in s.spent.drain(..) {
                 window.drop_image(old).ok();
@@ -2747,14 +2837,23 @@ impl Render for Frame {
                 let at = Bounds::new(point(b.left(), b.center().y - tall / 2.0), size(b.size.width, tall));
                 picture(img, at, at)
             });
-            (hills, line, s.waves.clock())
+            let lens = s.tracks_bounds.borrow().get(&Drag::Lens).copied().filter(|_| full);
+            let ring = s.waves.ring().zip(lens).map(|(img, b)| {
+                let side = b.size.width * waves::HALO;
+                let at = Bounds::new(point(b.center().x - side / 2.0, b.center().y - side / 2.0), size(side, side));
+                picture(img, at, at)
+            });
+            (hills, line, ring, s.waves.clock())
         });
         div()
             .relative()
             .size_full()
             .overflow_hidden()
             .bg(black())
+            .children(floor)
+            .children(before)
             .children(hills)
+            .children(ring)
             .child(self.shell.clone().cached(StyleRefinement::default().absolute().inset_0().size_full()))
             .children(line)
             .child(

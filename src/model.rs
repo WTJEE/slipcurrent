@@ -74,7 +74,7 @@ impl Track {
             Source::Local(p) => Input::File(p.clone()),
             _ => Input::Stream { url: self.url(server)?, ext: self.ext.clone() },
         };
-        Ok(Request { token, input, gain_db: self.gain_db, peak: self.peak, start })
+        Ok(Request { token, input, gain_db: self.gain_db, peak: self.peak, start, blend: 0.0 })
     }
 
     pub fn url(&self, server: Option<&ServerLogin>) -> anyhow::Result<String> {

@@ -28,6 +28,8 @@ pub struct Request {
     pub gain_db: Option<f64>,
     pub peak: Option<f64>,
     pub start: f64,
+    /// Seconds over which this song may fade in on top of the one before.
+    pub blend: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

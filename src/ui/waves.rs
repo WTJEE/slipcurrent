@@ -16,6 +16,8 @@ const COLS: usize = 300;
 const ROWS: usize = 120;
 const SPARKS: usize = 14_000;
 const CORE: usize = 1300;
+/// How far the fibres around the lens may reach, in radii of the lens.
+pub const HALO: f32 = 1.34;
 /// Steps of brightness that can be told apart.
 const LEVELS: usize = 1024;
 /// More pixels than this are not worth their cost; the picture is stretched a little instead.
@@ -74,6 +76,10 @@ pub struct Waves {
     plane: Vec<u16>,
     frame: Option<(Arc<RenderImage>, Bounds<Pixels>)>,
     line: Option<Arc<RenderImage>>,
+    /// The ring around the cover, and what it was drawn for.
+    ring: Option<(Arc<RenderImage>, (u32, u32, u32))>,
+    /// Place and length of each fibre around the lens.
+    fibres: Vec<(f32, f32)>,
 }
 
 fn smooth(x: f32) -> f32 {
@@ -118,18 +124,18 @@ fn ink_of(tones: &Tones) -> Vec<u32> {
 }
 
 /// Turns the plane into a picture and clears it for the next one.
-fn develop(plane: &mut [u16], (w, h): (usize, usize), ink: &[u32], see_through: bool) -> Arc<RenderImage> {
+fn develop(plane: &mut [u16], (w, h): (usize, usize), ink: &[u32]) -> Arc<RenderImage> {
     let mut px = vec![0u8; w * h * 4];
     let part = w * 48;
     px.par_chunks_mut(part * 4).zip(plane.par_chunks_mut(part)).for_each(|(out, plane)| {
         for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(plane.iter_mut()) {
-            let level = (*v as usize).min(LEVELS - 1);
-            // On top of something else, brightness becomes how much the point covers.
-            *o = ink[if see_through { level.max(LEVELS * 3 / 5) } else { level }].to_le_bytes();
-            if see_through {
-                o[3] = (level / 2).min(255) as u8;
+            if *v > 0 {
+                // Brightness becomes how much the point covers of what lies behind it.
+                let level = (*v as usize).min(LEVELS - 1);
+                *o = ink[level.max(LEVELS * 3 / 5)].to_le_bytes();
+                o[3] = (level * 5 / 8).min(255) as u8;
+                *v = 0;
             }
-            *v = 0;
         }
     });
     to_image(w as u32, h as u32, px)
@@ -158,6 +164,7 @@ impl Waves {
             let b = random();
             sparks.push(Spark { at, light: 0.30 + 0.70 * b * b, big: random() > 0.965, beat: random() * TAU });
         }
+        let fibres = (0..900).map(|_| (random(), random())).collect();
         Self {
             sparks,
             time: 20.0,
@@ -174,6 +181,8 @@ impl Waves {
             plane: vec![],
             frame: None,
             line: None,
+            ring: None,
+            fibres,
         }
     }
 
@@ -252,7 +261,7 @@ impl Waves {
         if place == Place::Hero && room.cloud.1 > 20.0 {
             self.cloud(area, k);
         }
-        let img = develop(&mut self.plane, area, &self.ink, false);
+        let img = develop(&mut self.plane, area, &self.ink);
         let bounds = Bounds::new(point(px(0.0), px(top)), size(px(room.w), px(high)));
         old.extend(self.frame.replace((img, bounds)).map(|f| f.0));
         true
@@ -311,7 +320,7 @@ impl Waves {
                 let crest = smooth((y + 0.55) * 0.75);
                 let side = smooth(0.5 + slope * 0.75);
                 let near = 1.0 - smooth((v - 0.62) / 0.38);
-                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { 1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) };
+                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10)) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) };
                 if lum > 1.0 {
                     add(&mut self.plane, area, sx, sy, lum * 1.5);
                 }
@@ -406,7 +415,72 @@ impl Waves {
                 add_big(&mut plane, area, x, y, v * if scale >= 1.5 { 1.0 } else { 0.62 });
             }
         }
-        old.extend(self.line.replace(develop(&mut plane, area, &self.ink, true)));
+        old.extend(self.line.replace(develop(&mut plane, area, &self.ink)));
+    }
+
+    /// Fine fibres of light around the lens in the player, moving with the sound, and the
+    /// ring that shows how much of the song has passed. `side` is the width of the picture.
+    pub fn draw_ring(&mut self, side: f32, scale: f32, progress: f32, bands: &[f32], old: &mut Vec<Arc<RenderImage>>) {
+        let n = (side * scale).round().max(8.0);
+        let key = (n as u32, (progress * 2000.0) as u32, self.ink[LEVELS / 2]);
+        if self.swell == 0.0 && self.ring.as_ref().is_some_and(|r| r.1 == key) {
+            return;
+        }
+        let area = (n as usize, n as usize);
+        let mut plane = vec![0u16; area.0 * area.1];
+        let (mid, lens) = (n / 2.0, n / 2.0 / HALO);
+        let t = self.time;
+        let open = self.swell;
+        // At rest only the ring is left.
+        for (i, (seat, long)) in self.fibres.iter().enumerate().take(if self.swell > 0.0 { usize::MAX } else { 0 }) {
+            let angle = (i as f32 + seat) / self.fibres.len() as f32 * TAU;
+            let loud = if bands.is_empty() {
+                0.62 + 0.20 * (angle * 3.0 + t * 1.1).sin() + 0.16 * (angle * 5.0 - t * 1.7).sin()
+            } else {
+                // Bass at the foot, treble at the top, the same on both sides.
+                let f = (angle / PI - 1.0).abs() * (bands.len() - 1) as f32;
+                let (i, k) = (f as usize, f.fract());
+                0.34 + 1.10 * (bands[i] + (bands[(i + 1).min(bands.len() - 1)] - bands[i]) * k)
+            };
+            let flow = 0.72 + 0.28 * (angle * 7.0 + t * 1.3 + long * 5.0).sin();
+            let reach = lens * (HALO - 1.0) * (0.10 + 0.86 * (loud * flow).clamp(0.0, 1.0) * (0.30 + 0.70 * long)) * open;
+            // Fibres lean with the turn, like grass in a current.
+            let bend = 0.05 * (t * 0.7 + angle * 2.0).sin();
+            let steps = (reach / 2.2) as usize + 1;
+            for s in 0..=steps {
+                let k = s as f32 / steps as f32;
+                let (sin, cos) = (angle + bend * k * k).sin_cos();
+                let r = lens * 1.012 + reach * k;
+                let (x, y) = (mid + sin * r, mid - cos * r);
+                if s == steps { add_big(&mut plane, area, x, y, 300.0 + 520.0 * long * open) } else { add(&mut plane, area, x, y, (110.0 + 190.0 * k) * open) }
+            }
+        }
+        // The ring, over the groove in the glass.
+        let (r, wide) = (lens * 0.86, 1.5 * scale);
+        let steps = (TAU * r / 0.7) as usize;
+        let done = progress.clamp(0.0, 1.0);
+        for s in 0..(steps as f32 * done) as usize {
+            let (sin, cos) = (s as f32 / steps as f32 * TAU).sin_cos();
+            for layer in 0..3 {
+                let r = r + (layer as f32 - 1.0) * wide / 2.0;
+                add(&mut plane, area, mid + sin * r, mid - cos * r, 560.0);
+            }
+        }
+        let (sin, cos) = (done * TAU).sin_cos();
+        for k in 0..60 {
+            let (a, d) = (k as f32 * 2.399_963, (k as f32 / 60.0).sqrt() * 4.4 * scale);
+            add_big(&mut plane, area, mid + sin * r + a.cos() * d, mid - cos * r + a.sin() * d, 420.0);
+        }
+        old.extend(self.ring.replace((develop(&mut plane, area, &self.ink), key)).map(|r| r.0));
+    }
+
+    pub fn ring(&self) -> Option<Arc<RenderImage>> {
+        self.ring.as_ref().map(|r| r.0.clone())
+    }
+
+    /// Hands the ring back once the player is closed.
+    pub fn drop_ring(&mut self, old: &mut Vec<Arc<RenderImage>>) {
+        old.extend(self.ring.take().map(|r| r.0));
     }
 }
 
@@ -456,5 +530,10 @@ mod tests {
             w.draw_line(700.0, 56.0, 1.0, 0.4, &bands, None, &mut vec![]);
         }
         println!("line: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            w.draw_ring(560.0, 1.0, 0.4, &bands, &mut vec![]);
+        }
+        println!("ring: {:.2} ms a frame", t.elapsed().as_secs_f64() * 5.0);
     }
 }

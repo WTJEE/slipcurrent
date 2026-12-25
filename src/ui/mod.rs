@@ -53,7 +53,10 @@ pub enum View {
 enum Drag {
     Seek,
     BigSeek,
+    /// Only measured: where the lens in the player is.
+    Lens,
     Volume,
+    Balance,
     Eq(usize),
     Tone(usize),
 }
@@ -99,6 +102,8 @@ enum Dialog {
 enum Msg {
     Library(Vec<Track>),
     Scene(String, Arc<Scene>),
+    /// Gain and peak of some files, and whether these were the last.
+    Loudness(Vec<(String, Option<(f64, f64)>)>, bool),
     Cover(String, Option<String>),
     Wave(String, Option<Vec<f32>>),
     Lyrics(String, Option<Lyrics>),
@@ -204,6 +209,8 @@ pub struct Shell {
     tracks_bounds: Rc<RefCell<HashMap<Drag, Bounds<Pixels>>>>,
     muted_from: Option<f64>,
     sleep_at: Option<Instant>,
+    /// Files are being measured for volume levelling.
+    measuring: bool,
 
     search: Entity<TextInput>,
     name: Entity<TextInput>,
@@ -393,6 +400,7 @@ impl Shell {
             tracks_bounds: Default::default(),
             muted_from: None,
             sleep_at: None,
+            measuring: false,
             search,
             name,
             login,
@@ -579,6 +587,16 @@ impl Shell {
                 self.waves.draw_line(b.size.width.into(), h, self.room.scale, self.progress(), &bands, shape.as_ref().map(|s| &s[..]), &mut self.spent);
                 moved = true;
             }
+        }
+        let lens = self.tracks_bounds.borrow().get(&Drag::Lens).copied().filter(|_| place == waves::Place::Stage);
+        match lens {
+            Some(b) => {
+                let was = self.waves.ring();
+                let bands = if known { self.bands.clone() } else { vec![] };
+                self.waves.draw_ring(f32::from(b.size.width) * waves::HALO, self.room.scale, self.progress(), &bands, &mut self.spent);
+                moved |= was.map(|r| r.id) != self.waves.ring().map(|r| r.id);
+            }
+            None => self.waves.drop_ring(&mut self.spent),
         }
         if !moved {
             // Without a new picture the next tick has to look again by itself.
@@ -777,6 +795,20 @@ impl Shell {
                 }
                 Err(e) => self.login_state = Fetch::Failed(e),
             },
+            Msg::Loudness(found, done) => {
+                let found: HashMap<_, _> = found.into_iter().collect();
+                for t in &mut self.lib {
+                    if let Some(l) = found.get(&t.id) {
+                        (t.gain_db, t.peak) = l.map_or((Some(0.0), None), |(g, p)| (Some(g), Some(p)));
+                    }
+                }
+                if !found.is_empty() {
+                    self.save_library();
+                }
+                if done {
+                    self.measuring = false;
+                }
+            }
             Msg::Devices(d) => self.devices = d,
             Msg::Spotify(e) => self.sp_event(e, cx),
         }
@@ -797,6 +829,7 @@ impl Shell {
         self.artists = artists.into_iter().map(|(n, (c, i))| (n, c, i)).collect();
         self.artists.sort_by_cached_key(|a| fold(&a.0));
         self.lib = lib;
+        self.measure_loudness();
         self.refresh_list(cx);
     }
 
@@ -836,6 +869,63 @@ impl Shell {
             // Loose files are played right away, without entering the library.
             self.play_list(files, 0, cx);
         }
+    }
+
+    /// Loads a headphone correction exported by AutoEq.
+    fn pick_phones(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(p))) = rx.await
+                && let Some(p) = p.first().cloned()
+            {
+                this.update(cx, |this, cx| {
+                    this.load_phones(&p);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn load_phones(&mut self, p: &std::path::Path) {
+        use crate::audio::dsp::Phones;
+        let small = std::fs::metadata(p).is_ok_and(|m| m.len() < 100_000);
+        let name = p.file_stem().map(|s| s.to_string_lossy().replace("ParametricEQ", "").replace("ParametricEq", "").trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "My headphones".into());
+        match small.then(|| std::fs::read(p).ok()).flatten().and_then(|b| Phones::parse(&name, &String::from_utf8_lossy(&b))) {
+            Some(phones) => {
+                self.say(format!("Correction for {name} is on"));
+                (self.state.dsp.phones, self.state.dsp.phones_on) = (Some(phones), true);
+                self.push_dsp();
+            }
+            None => self.say("There are no filters in this file. Choose Equalizer APO parametric EQ on autoeq.app."),
+        }
+    }
+
+    /// Finds out how loud files without ReplayGain tags are, one after another.
+    fn measure_loudness(&mut self) {
+        if !self.state.dsp.replay_gain || self.measuring {
+            return;
+        }
+        let mut files: Vec<(String, PathBuf)> = self.lib.iter().filter(|t| t.gain_db.is_none()).filter_map(|t| match &t.source { Source::Local(p) => Some((t.id.clone(), p.clone())), _ => None }).collect();
+        if files.is_empty() {
+            return;
+        }
+        // What is about to play comes first.
+        let soon: HashSet<&str> = self.state.queue.iter().skip(self.state.queue_pos).take(50).map(|t| t.id.as_str()).collect();
+        files.sort_by_key(|f| !soon.contains(f.0.as_str()));
+        self.measuring = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for part in files.chunks(8) {
+                // A file that can't be measured is played as it is.
+                let found = part.iter().map(|(id, p)| (id.clone(), crate::audio::loudness::measure(p).ok().flatten())).collect();
+                if tx.send(Msg::Loudness(found, false)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Msg::Loudness(vec![], true));
+        });
     }
 
     fn pick_folder(&mut self, for_downloads: bool, cx: &mut Context<Self>) {
@@ -1126,7 +1216,12 @@ impl Shell {
 
     /// Prefers the downloaded copy of a remote track.
     fn playable(&self, t: &Track) -> Track {
-        self.downloaded(t).cloned().unwrap_or_else(|| t.clone())
+        let mut t = self.downloaded(t).cloned().unwrap_or_else(|| t.clone());
+        if t.gain_db.is_none() && t.is_local() && let Some(l) = self.lib.iter().find(|l| l.id == t.id) {
+            // Measured since the song was put in the queue.
+            (t.gain_db, t.peak) = (l.gain_db, l.peak);
+        }
+        t
     }
 
     fn downloaded(&self, t: &Track) -> Option<&Track> {
@@ -1162,7 +1257,9 @@ impl Shell {
                 self.token += 1;
                 let t = self.playable(&self.state.queue[ix]);
                 match t.request(self.token, 0.0, self.state.server.as_ref()) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        let joined = self.current.as_ref().is_some_and(|c| c.album_key() == t.album_key() && t.no == c.no + 1);
+                        r.blend = if joined { 0.0 } else { self.state.dsp.crossfade };
                         self.next = Some((self.token, ix, id));
                         self.engine.set_next(Some(r));
                     }
@@ -1526,6 +1623,13 @@ impl Shell {
         let y = ((at.y - b.top()) / b.size.height).clamp(0.0, 1.0);
         match d {
             Drag::Seek | Drag::BigSeek => self.drag_value = x,
+            Drag::Lens => {}
+            Drag::Balance => {
+                // The middle is easy to hit.
+                let b = ((x as f64 * 2.0 - 1.0) * 20.0).round() / 20.0;
+                self.state.dsp.balance = if b.abs() < 0.08 { 0.0 } else { b };
+                self.push_dsp();
+            }
             Drag::Volume => self.set_volume(x as f64),
             Drag::Eq(i) => {
                 let db = ((0.5 - y as f64) * 24.0 * 2.0).round() / 2.0;

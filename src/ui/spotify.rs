@@ -759,35 +759,21 @@ impl Shell {
             .enumerate()
             .map(|(i, l)| {
                 let pic = if i == 0 {
-                    div()
-                        .size(px(42.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(4.))
-                        .bg(linear_gradient(145., linear_color_stop(rgb(0x6b5cff), 0.), linear_color_stop(rgb(0x9fd0ff), 1.)))
-                        .child(icon("heart-on", 19., white()))
+                    mark("heart-on", 42., 8., self.accent())
                 } else {
                     art(self.cover(l.cover.as_deref()), &l.id, 42., 4., false)
                 };
                 div()
+                    .rounded(px(CORNER))
                     .id(("sp-tile", i))
                     .w(px(w))
                     .h(px(56.))
-                    .pl(px(7.))
                     .pr(px(12.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .relative()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(ink(0.06))
-                    .child(gleam(0.22))
-                    .bg(card())
                     .cursor_pointer()
-                    .hover(|s| s.bg(card_lit()))
+                    .hover(|s| s.opacity(0.8))
                     .child(pic)
                     .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(l.title.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(View::SpotifyList(l.clone()), cx)))
@@ -876,7 +862,7 @@ impl Shell {
                 )
                 .child(note("Downloads about 10 MB straight from Spotify. By using it you accept Spotify's terms.")),
         };
-        Some(surface().flex_none().child(body.relative().p(px(18.))))
+        Some(sheet().flex_none().child(body.relative().p(px(18.))))
     }
 
     fn sp_queue_row(&mut self, s: &Song, ix: Option<usize>, cx: &mut Cx) -> Stateful<Div> {
@@ -893,6 +879,8 @@ impl Shell {
             .gap(px(10.))
             .rounded(px(CORNER))
             .cursor_pointer()
+            .relative()
+            .when(ix.is_some(), |d| d.child(rule(92.)))
             .hover(|s| s.bg(ink(0.06)))
             .child(lead(100_000 + ix.unwrap_or(0), ix.map_or(String::new(), |i| (i + 1).to_string()), ix.is_none(), playing, accent))
             .child(art(cover, &s.album, 40., 4., false))
@@ -1029,17 +1017,7 @@ impl Shell {
             .gap(px(22.))
             .when(l.is_artist(), |d| d.child(monogram(&l.title, 132.)))
             .when(l.id.is_empty(), |d| {
-                d.child(
-                    div()
-                        .size(px(132.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(18.))
-                        .bg(linear_gradient(145., linear_color_stop(rgb(0x6b5cff), 0.), linear_color_stop(rgb(0x9fd0ff), 1.)))
-                        .child(icon("heart-on", 52., white())),
-                )
+                d.child(mark("heart-on", 132., 20., self.accent()))
             })
             .when(l.cover.is_some(), |d| d.child(art(cover, &l.id, 132., 8., true)))
             .child(
@@ -1132,7 +1110,9 @@ impl Shell {
             .gap(px(12.))
             .rounded(px(CORNER))
             .cursor_pointer()
-            .map(|d| if now { d.bg(ink(0.05)) } else { d.hover(|s| s.bg(ink(0.05))) })
+            .relative()
+            .child(rule(100.))
+            .hover(|s| s.bg(ink(0.05)))
             .child(lead(ix, (ix + 1).to_string(), now, self.sp_playing(), self.accent()))
             .child(art(cover, &s.album, 42., 4., false))
             .child(two_lines(s.title.clone(), s.artist.clone(), color))

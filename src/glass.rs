@@ -1,9 +1,9 @@
-//! Liquid glass, and the colours of the song.
+//! The colours of the song: a little light on black, and the glass in front of it.
 //!
-//! GPUI has no backdrop filter, so the material is computed here. Menus and
-//! dialogs render what a slab of glass at their exact position would show of a
-//! nearly black room lit by the song: a frosted body and a bevelled edge that
-//! bends the picture behind it.
+//! GPUI has no backdrop filter, so both are computed here. The light is soft to begin
+//! with, so a panel in front of it only needs the glass itself: a black veil, streaks of
+//! reflected light and an edge that catches it. Menus and dialogs float over sharp
+//! content; they render what a frosted slab at their exact position would show.
 
 use crate::ui::waves::{Tones, tones};
 use gpui::*;
@@ -27,11 +27,13 @@ pub struct Palette {
     pub accent: Rgb,
     /// For the living background.
     pub tones: Tones,
+    /// Light from above, from the side and from below.
+    pub flood: [Rgb; 3],
 }
 
 impl Default for Palette {
     fn default() -> Self {
-        Self { a: [0.13, 0.17, 0.27], b: [0.12, 0.15, 0.24], accent: [0.42, 0.70, 1.0], tones: tones(0.575, 0.50, 0.85) }
+        Self { a: [0.13, 0.17, 0.27], b: [0.12, 0.15, 0.24], accent: [0.42, 0.70, 1.0], tones: tones(0.575, 0.50, 0.85), flood: flood(0.60, 0.72, 0.62) }
     }
 }
 
@@ -44,6 +46,153 @@ pub fn hsl(h: f32, s: f32, l: f32) -> Rgb {
 fn near(a: f32, b: f32) -> f32 {
     let d = (b - a + 0.5).rem_euclid(1.0) - 0.5;
     a + d.clamp(-0.10, 0.10)
+}
+
+/// The second hue again, but far enough from the first to be seen next to it.
+fn turned(a: f32, b: f32) -> f32 {
+    let d = (b - a + 0.5).rem_euclid(1.0) - 0.5;
+    a + if d.abs() < 0.09 { 0.11f32.copysign(d) } else { d.clamp(-0.22, 0.22) }
+}
+
+/// A hue as bright as white text on it allows, whatever the hue.
+fn lit(h: f32, s: f32, brightness: f32) -> Rgb {
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let bright = |c: Rgb| linear(c[0]) * 0.2126 + linear(c[1]) * 0.7152 + linear(c[2]) * 0.0722;
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..12 {
+        let l = (low + high) / 2.0;
+        if bright(hsl(h, s, l)) < brightness { low = l } else { high = l }
+    }
+    hsl(h, s, low)
+}
+
+fn flood(h1: f32, h2: f32, s: f32) -> [Rgb; 3] {
+    [lit(h1, s, 0.135), lit(h2, s, 0.085), lit(h2, s, 0.045)]
+}
+
+/// What lies behind everything: black, with a breath of the song's colours from above
+/// and behind the cover in the player.
+pub fn floor(p: &Palette, w: u32, h: u32) -> Arc<RenderImage> {
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    let (fw, fh) = (w as f32, h as f32);
+    // Centre, reach and strength of each light, in parts of the window.
+    let spots = [(0.60, -0.24, 0.42, 0.40, p.flood[0], 0.50), (0.29, 0.38, 0.24, 0.36, p.flood[0], 0.20), (1.06, -0.10, 0.22, 0.40, p.flood[1], 0.26), (0.50, 1.16, 0.55, 0.16, p.flood[2], 0.20)];
+    let columns: Vec<[f32; 4]> = (0..w).map(|x| spots.map(|s| (-((x as f32 / fw - s.0) / s.2).powi(2)).exp())).collect();
+    out.par_chunks_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
+        let v = y as f32 / fh;
+        let rows = spots.map(|s| (-((v - s.1) / s.3).powi(2)).exp() * s.5);
+        for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut c: Rgb = [0.0; 3];
+            for i in 0..4 {
+                let k = columns[x][i] * rows[i];
+                for n in 0..3 {
+                    // Lights add up without ever washing out.
+                    c[n] += (1.0 - c[n] * 1.6).max(0.0) * spots[i].4[n] * k;
+                }
+            }
+            put(o, c, 1.0, x, y);
+        }
+    });
+    to_image(w, h, out)
+}
+
+/// What a sheet of glass is for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Pane {
+    /// The bars above and below the content.
+    Panel,
+    /// The round lens in the player.
+    Lens,
+}
+
+/// The glass alone, to be laid over whatever is behind it.
+fn pane_pixels(kind: Pane, w: usize, h: usize, radius: f32, scale: f32) -> Vec<u8> {
+    let (fw, fh) = (w as f32, h as f32);
+    let radius = radius.min(fw / 2.0).min(fh / 2.0);
+    let (hx, hy) = (fw / 2.0 - radius, fh / 2.0 - radius);
+    let (veil, sheen, line) = match kind {
+        Pane::Panel => (0.72, 0.082, 0.36),
+        Pane::Lens => (0.62, 0.15, 0.85),
+    };
+    let mut out = vec![0u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (px, py) = (x as f32 + 0.5 - fw / 2.0, y as f32 + 0.5 - fh / 2.0);
+            let (qx, qy) = (px.abs() - hx, py.abs() - hy);
+            let (mx, my) = (qx.max(0.0), qy.max(0.0));
+            let len = (mx * mx + my * my).sqrt();
+            let depth = radius - len - qx.max(qy).min(0.0);
+            if depth <= -0.5 {
+                continue;
+            }
+            let (nx, ny) = if len > 0.0 { (mx / len * px.signum(), my / len * py.signum()) } else if qx > qy { (px.signum(), 0.0) } else { (0.0, py.signum()) };
+            let d = depth / scale;
+            let (u, v) = (x as f32 / fw, y as f32 / fh);
+            // Two streaks of light lie across the glass, softer towards its foot.
+            let t = (x as f32 + y as f32 * 0.42) / (fw + fh * 0.42);
+            let streak = |at: f32, wide: f32| (-((t - at) / wide).powi(2)).exp();
+            let mut light = sheen * (0.42 + 0.95 * streak(0.12, 0.20) + 0.55 * streak(0.66, 0.11)) * (1.0 - 0.72 * smooth(v));
+            // The rim: a hairline, brightest where it faces the light, and a breath of it inside.
+            let facing = -(nx * 0.50 + ny * 0.87);
+            let across = 0.55 + 0.45 * (u * std::f32::consts::PI).sin();
+            let edge = (1.0 - (d - 0.6).abs()).clamp(0.0, 1.0);
+            light += edge * line * (0.30 + 0.90 * facing.max(0.0).powi(2) * across + 0.32 * (-facing).max(0.0).powi(3));
+            light += (1.0 - d / 9.0).clamp(0.0, 1.0).powi(3) * line * 0.22 * (0.35 + 0.65 * facing.max(0.0));
+            if kind == Pane::Lens {
+                // A groove for the progress ring, and a second bevel around it.
+                let r = (px * px + py * py).sqrt() / (fw / 2.0);
+                light += 0.07 * (-((r - 0.86) * fw / 2.0 / scale / 0.9).powi(2)).exp();
+                light += 0.10 * smooth((r - 0.86) / 0.14) * (0.25 + 0.75 * facing.max(0.0));
+            }
+            let light = light.clamp(0.0, 0.92);
+            let a = 1.0 - (1.0 - veil) * (1.0 - light);
+            let c = (0.035 * veil * (1.0 - light) + light) / a;
+            let n = (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract();
+            let c = (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            *o = [c, c, c, (a * (depth + 0.5).clamp(0.0, 1.0) * 255.0 + n) as u8];
+        }
+    });
+    out
+}
+
+type PaneKey = (Pane, u32, u32, u32, u32);
+
+thread_local! {
+    /// Sheets by shape, with the moment each was last used. Equal tiles share one.
+    static PANES: RefCell<(u64, HashMap<PaneKey, (u64, Arc<RenderImage>)>)> = RefCell::default();
+}
+
+/// Glass filling its (relative) parent, to be its first child.
+pub fn pane(kind: Pane, radius: f32) -> impl IntoElement {
+    canvas(|_, _, _| (), move |bounds, _, window, _| {
+        let scale = window.scale_factor();
+        let dev = |p: Pixels| (f32::from(p) * scale).round();
+        let (w, h) = (dev(bounds.size.width), dev(bounds.size.height));
+        if w < 2.0 || h < 2.0 {
+            return;
+        }
+        let key = (kind, w as u32, h as u32, (radius * 10.0) as u32, (scale * 100.0) as u32);
+        let img = PANES.with_borrow_mut(|(now, all)| {
+            *now += 1;
+            if !all.contains_key(&key) && all.len() >= 72 {
+                // Only shapes left over from other window sizes get this old.
+                let old: Vec<_> = { let mut v: Vec<_> = all.iter().map(|(k, p)| (p.0, *k)).collect(); v.sort_unstable_by_key(|p| p.0); v.into_iter().take(24).map(|p| p.1).collect() };
+                for k in old {
+                    if let Some((_, img)) = all.remove(&k) {
+                        window.drop_image(img).ok();
+                    }
+                }
+            }
+            let entry = all.entry(key).or_insert_with(|| (0, to_image(w as u32, h as u32, pane_pixels(kind, w as usize, h as usize, radius * scale, scale))));
+            entry.0 = *now;
+            entry.1.clone()
+        });
+        let at = Bounds { origin: point(px(dev(bounds.left()) / scale), px(dev(bounds.top()) / scale)), size: size(px(w / scale), px(h / scale)) };
+        window.paint_image(at, at, Corners::default(), img, 0, false).ok();
+    })
+    .absolute()
+    .inset_0()
+    .size_full()
 }
 
 impl Palette {
@@ -61,7 +210,7 @@ impl Palette {
         }
         if total / ((img.width() * img.height()) as f32) < 0.04 {
             // Black-and-white art gets silver light.
-            return Some(Self { a: [0.2, 0.21, 0.24], b: [0.18, 0.19, 0.22], accent: [0.90, 0.91, 0.94], tones: tones(0.6, 0.6, 0.06) });
+            return Some(Self { a: [0.2, 0.21, 0.24], b: [0.18, 0.19, 0.22], accent: [0.90, 0.91, 0.94], tones: tones(0.6, 0.6, 0.06), flood: flood(0.62, 0.62, 0.08) });
         }
         let best = |skip: Option<usize>| {
             (0..24usize)
@@ -73,12 +222,12 @@ impl Palette {
         let second = best(Some(first));
         let h1 = (first as f32 + 0.5) / 24.0;
         let h2 = if bins[second] > bins[first] * 0.12 { (second as f32 + 0.5) / 24.0 } else { h1 + 0.09 };
-        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.62, 0.74), tones: tones(h1, near(h1, h2), 0.72) })
+        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.62, 0.74), tones: tones(h1, near(h1, h2), 0.72), flood: flood(h1, turned(h1, h2), 0.66) })
     }
 
     /// Colours for a track without artwork, matching the tile drawn in its place.
     pub fn from_hue(h: f32) -> Self {
-        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.62, 0.76), tones: tones(h, h + 0.08, 0.72) }
+        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.62, 0.76), tones: tones(h, h + 0.08, 0.72), flood: flood(h, h + 0.12, 0.62) }
     }
 }
 
@@ -96,7 +245,7 @@ impl Backdrop {
         let gain = 0.17 / luma(&px).max(0.17);
         shade(&mut px, |c, u, v| {
             let k = smooth(u * 0.35 + v * 0.75);
-            let light = gain * (0.16 - 0.12 * k);
+            let light = gain * (0.46 - 0.30 * k);
             std::array::from_fn(|i| TOP[i] + (LOW[i] - TOP[i]) * k + c[i] * light)
         });
         Self::from_pixels(px)
@@ -318,6 +467,15 @@ impl Glass {
         self.scene = s;
     }
 
+    pub fn palette(&self) -> Palette {
+        self.scene.palette
+    }
+
+    /// Changes with every new set of colours.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
     pub fn accent(&self) -> Hsla {
         let [r, g, b] = self.scene.palette.accent;
         Rgba { r, g, b, a: 1.0 }.into()
@@ -363,7 +521,7 @@ pub fn slab(glass: &GlassRef, id: &'static str, s: Slab) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backdrop, H, MENU, W, render};
+    use super::{Backdrop, H, MENU, Palette, Pane, W, floor, pane_pixels, render};
 
     #[test]
     fn panels_have_cut_corners_and_stay_dark_under_white_art() {
@@ -376,5 +534,36 @@ mod tests {
             // Text is white: the middle of a panel must stay dark enough for it.
             assert!(mid[..3].iter().all(|v| *v < 90), "{mid:?}");
         }
+    }
+
+    #[test]
+    fn white_text_stays_readable_on_every_colour() {
+        for i in 0..24 {
+            let p = Palette::from_hue(i as f32 / 24.0);
+            let img = floor(&p, 320, 200);
+            let px = img.as_bytes(0).unwrap();
+            let linear = |v: u8| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            let most = px.as_chunks::<4>().0.iter().map(|c| linear(c[2]) * 0.2126 + linear(c[1]) * 0.7152 + linear(c[0]) * 0.0722).fold(0.0, f32::max);
+            assert!(1.05 / (most + 0.05) > 4.5, "hue {i}: {most}");
+        }
+    }
+
+    #[test]
+    fn glass_is_cut_to_shape_and_lets_light_through() {
+        let px = pane_pixels(Pane::Panel, 270, 600, 20.0, 1.0);
+        assert_eq!(px[3], 0, "corner must be cut");
+        let mid = px[(300 * 270 + 135) * 4 + 3];
+        assert!((90..230).contains(&mid), "{mid}");
+    }
+
+    #[test]
+    #[ignore = "measures time"]
+    fn light_is_cheap() {
+        let p = Palette::default();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            floor(&p, 1920, 1040);
+        }
+        println!("floor: {:.1} ms", t.elapsed().as_secs_f64() * 50.0);
     }
 }

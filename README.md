@@ -36,8 +36,11 @@ To share a build with friends, set `SLIPCURRENT_SPOTIFY_ID` to your Client ID wh
 
 - **WASAPI exclusive mode** bypasses the Windows mixer and sets your DAC to the song's own sample rate.
 - **Bit-perfect output** when the device accepts the file's format, volume is at 100% and effects are off. The player bar tells you whether you're getting it, and the Sound page shows every step on the way out.
-- **Gapless playback** between songs.
-- **Equalizer, headphone crossfeed, ReplayGain and resampling**, all processed in 64-bit.
+- **Gapless playback** between songs, or a crossfade of 3, 6 or 12 seconds. Albums always stay gapless.
+- **Headphone correction**: load a parametric EQ file for your model from [AutoEq](https://autoeq.app).
+- **Volume levelling** from ReplayGain tags. Files without tags are measured in the background (ITU-R BS.1770).
+- **Fuller at low volume** brings back the bass and treble that ears lose when music is quiet.
+- **Ten-band equalizer, crossfeed, balance and resampling**, all processed in 64-bit, with a look-ahead limiter against clipping and noise-shaped dither for 16-bit devices.
 - **Quick tuning** with five sliders (bass, vocals, treble, width, loudness) and ready mixes, for everything except Spotify, which doesn't allow it.
 
 No player can improve on a lossless file. What it can do is leave it untouched, and play hi-res recordings at their full rate if you have them.
@@ -46,7 +49,7 @@ No player can improve on a lossless file. What it can do is leave it untouched, 
 
 Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type.
 
-Behind it all, waves and a flowing cloud made of thousands of points move in the colours of the song. They rest when the music does, and you can turn them off in Settings.
+The library lies on plain black. Waves, a flowing cloud and a ring of light around the cover, all made of fine points, move in the colours of the song. They rest when the music does, and you can turn them off in Settings.
 
 | Key | Action |
 | --- | --- |
