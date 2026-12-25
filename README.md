@@ -1,40 +1,55 @@
 # Slipcurrent
 
-Natywny odtwarzacz muzyki na Windows, napisany w Ruście i GPUI. Bez przeglądarki w środku.
+A native music player for Windows, written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
 
-![Album](docs/album.png)
-![Odtwarzacz](docs/player.png)
+![An album page with the queue on the right](docs/album.png)
+![The full player with synced lyrics](docs/player.png)
 
-## Skąd jest muzyka
+## Where the music comes from
 
-- **Audius**: popularne utwory i szukanie. To otwarta platforma niezależnych artystów. Strumień to MP3 320, a pobrać można tylko to, na co pozwolił artysta.
-- **Internet Archive**: koncerty we FLAC, do słuchania i pobierania.
-- **Twoje pliki**: wskaż folder albo upuść go na okno.
-- **Twój serwer**: Navidrome, Gonic i inne zgodne z Subsonic.
+- **Audius**: popular songs and search on an open platform for independent artists. Streams are 320 kbps MP3. You can download a song only if its artist allows it.
+- **Internet Archive**: live concerts in FLAC, to stream or download.
+- **Your files**: choose a folder in Settings, or drop one on the window.
+- **Your server**: Navidrome, Gonic and other Subsonic-compatible servers.
 
-Nie ma tu katalogu Spotify. Pobieranie z niego wymagałoby łamania zabezpieczeń DRM.
+There is no major-label catalogue, and nothing here downloads from Spotify.
 
-## Dźwięk
+## Sound
 
-- WASAPI exclusive: omija mikser Windows i ustawia częstotliwość przetwornika pod utwór.
-- Bit-perfect, gdy urządzenie przyjmuje format pliku, głośność jest na 100% i efekty są wyłączone. Aplikacja pokazuje przy utworze, czy tak jest.
-- Przejścia między utworami bez przerwy.
-- Korektor, crossfeed, ReplayGain i zmiana częstotliwości liczone na 64 bitach.
+- **WASAPI exclusive mode** bypasses the Windows mixer and sets your DAC to the song's own sample rate.
+- **Bit-perfect output** when the device accepts the file's format, volume is at 100% and effects are off. The player bar tells you whether you're getting it, and the Sound page shows every step on the way out.
+- **Gapless playback** between songs.
+- **Equalizer, headphone crossfeed, ReplayGain and resampling**, all processed in 64-bit.
 
-Bezstratnego pliku nie da się „ulepszyć”. Najlepsze, co może zrobić odtwarzacz, to niczego po drodze nie zepsuć i zagrać hi-res, jeśli masz takie nagranie.
+No player can improve on a lossless file. What it can do is leave it untouched, and play hi-res recordings at their full rate if you have them.
 
-## Budowanie
+## Everyday things
 
-Potrzebny jest Rust (wersję wybiera `rust-toolchain.toml`) i Visual Studio Build Tools.
+Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type.
+
+| Key | Action |
+| --- | --- |
+| Space | Play or pause |
+| ← → | Skip 5 seconds |
+| Ctrl + ← → | Previous or next song |
+| ↑ ↓, M | Volume, mute |
+| S, R, L | Shuffle, repeat, like |
+| Ctrl + F | Search |
+
+## Build it
+
+You need Rust (`rust-toolchain.toml` picks the version) and the Visual Studio Build Tools with the C++ workload.
 
 ```powershell
 cargo run --release
 ```
 
-Jeśli linker zgłosi zbyt długą ścieżkę, ustaw krótki `CARGO_TARGET_DIR`, na przykład `C:\t`.
+If the linker says a path is too long, set `CARGO_TARGET_DIR` to something short, such as `C:\t`.
 
-Testy: `cargo test --release`. Test z prawdziwą siecią: dodaj `-- --include-ignored`.
+Run the tests with `cargo test --release`. Add `-- --include-ignored` to include the ones that need a network connection and audio hardware.
 
-## Podziękowania
+## Credits
 
-Obsługa pola tekstowego w `src/ui/input.rs` opiera się na przykładzie `input` z GPUI (Apache-2.0, Zed Industries).
+- Text input in `src/ui/input.rs` is based on GPUI's `input` example, by Zed Industries ([Apache-2.0](licenses/GPUI-LICENSE-APACHE.txt)).
+- The interface uses [Inter](https://github.com/rsms/inter), cut to static weights ([SIL Open Font License](assets/fonts/Inter-LICENSE.txt)).
+- The albums in the screenshots are made up.

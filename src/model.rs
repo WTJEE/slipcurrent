@@ -74,12 +74,12 @@ impl Track {
 
     pub fn url(&self, server: Option<&ServerLogin>) -> anyhow::Result<String> {
         match &self.source {
-            Source::Local(_) => anyhow::bail!("Plik lokalny"),
+            Source::Local(_) => anyhow::bail!("Local file"),
             Source::Archive { item, file, .. } => Ok(crate::sources::archive_url(item, file)),
             Source::Audius { id, .. } => Ok(crate::sources::audius_url(id)),
             Source::Server { id } => server
                 .map(|s| s.url("download", &[("id", id)]))
-                .ok_or_else(|| anyhow::anyhow!("Zaloguj się do swojego serwera w Ustawieniach")),
+                .ok_or_else(|| anyhow::anyhow!("Sign in to your server in Settings")),
         }
     }
 

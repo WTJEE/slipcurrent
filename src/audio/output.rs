@@ -75,7 +75,7 @@ impl Output {
 
     fn open_exclusive(device: &Device, name: &str, src_rate: u32, upsample: bool) -> Result<Self> {
         let probe = device.get_iaudioclient()?;
-        let mut last = anyhow!("Urządzenie nie obsługuje trybu exclusive dla tego formatu");
+        let mut last = anyhow!("The device doesn't support exclusive mode for this format");
         for rate in rate_candidates(src_rate, upsample) {
             for (store, valid) in INTS {
                 let want = WaveFormat::new(store, valid, SampleType::Int, rate as usize, 2, None);
@@ -86,7 +86,7 @@ impl Output {
                         let busy = matches!(e.downcast_ref::<WasapiError>(), Some(WasapiError::Windows(w))
                             if matches!(w.code().0 as u32, 0x8889_000A | 0x8889_000E));
                         if busy {
-                            return Err(anyhow!("Inny program zajmuje urządzenie albo Windows blokuje tryb exclusive"));
+                            return Err(anyhow!("Another app is using the device, or Windows blocks exclusive mode"));
                         }
                         last = e;
                     }
@@ -160,7 +160,24 @@ impl Output {
 
 #[cfg(test)]
 mod tests {
-    use super::rate_candidates;
+    use super::*;
+    /// Asks drivers what they accept without opening a stream, so nothing is interrupted.
+    #[test]
+    #[ignore = "needs audio hardware"]
+    fn list_exclusive_formats() {
+        let _ = initialize_mta();
+        let e = DeviceEnumerator::new().unwrap();
+        for d in &e.get_device_collection(Direction::Render).unwrap() {
+            let d = d.unwrap();
+            let c = d.get_iaudioclient().unwrap();
+            println!("{} (mix {} Hz)", d.get_friendlyname().unwrap(), c.get_mixformat().unwrap().get_samplespersec());
+            for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+                let ok: Vec<_> = INTS.iter().filter(|(s, v)| c.is_supported_exclusive_with_quirks(&WaveFormat::new(*s, *v, SampleType::Int, rate, 2, None)).is_ok()).collect();
+                println!("  {rate}: {ok:?}");
+            }
+        }
+    }
+
     #[test]
     fn native_rate_first_then_same_family() {
         assert_eq!(rate_candidates(44_100, false)[..3], [44_100, 88_200, 176_400]);

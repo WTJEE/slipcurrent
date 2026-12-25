@@ -4,13 +4,14 @@ use super::icons::icon;
 use super::*;
 use crate::audio::dsp::EQ_FREQS;
 use crate::downloads::JobState;
-use crate::glass::{CAPSULE, MENU, PANEL, STAGE, STAGE_CHIP, slab, CHIP};
+use crate::glass::{MENU, slab};
 
 const TEXT: f32 = 0.95;
-const SOFT: f32 = 0.68;
-const FAINT: f32 = 0.50;
+const SOFT: f32 = 0.62;
+const FAINT: f32 = 0.46;
+const CORNER: f32 = 10.0;
 const GAP: f32 = 18.0;
-const ROW: f32 = 54.0;
+const ROW: f32 = 58.0;
 
 fn ink(a: f32) -> Hsla {
     white().opacity(a)
@@ -96,8 +97,13 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
+/// A quiet flat surface. Only things that float over content are glass.
+fn surface() -> Div {
+    div().relative().rounded(px(16.)).bg(ink(0.038))
+}
+
 fn heading(s: impl Into<SharedString>) -> Div {
-    div().flex_none().text_size(px(28.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).truncate().child(s.into())
+    div().flex_none().text_size(px(30.)).line_height(px(40.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).truncate().child(s.into())
 }
 
 fn section(s: impl Into<SharedString>) -> Div {
@@ -179,9 +185,9 @@ impl Shell {
 
     // ---- top bar -------------------------------------------------------------
 
-    /// A floating piece of glass that holds a few controls.
-    fn chip(&self, id: &'static str) -> Div {
-        div().relative().h(px(42.)).flex_none().child(slab(&self.glass, id, CHIP))
+    /// A rounded holder for a few controls.
+    fn chip() -> Div {
+        div().relative().h(px(42.)).flex_none().rounded_full().bg(ink(0.06))
     }
 
     fn top_bar(&self, cx: &mut Cx) -> Div {
@@ -209,13 +215,13 @@ impl Shell {
                     .child(icon("wave", 22., accent))
                     .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).child("Slipcurrent")),
             )
-            .child(self.chip("t-back").w(px(42.)).child(
+            .child(Self::chip().w(px(42.)).child(
                 div().relative().size_full().flex().items_center().justify_center().child(
-                    icon_btn("back", "back", "Wstecz", ink(if self.history.is_empty() { 0.3 } else { 0.9 })).on_click(cx.listener(|this, _, _, cx| this.back(cx))),
+                    icon_btn("back", "back", "Back", ink(if self.history.is_empty() { 0.3 } else { 0.9 })).on_click(cx.listener(|this, _, _, cx| this.back(cx))),
                 ),
             ))
             .child(
-                self.chip("t-search").w(px(400.)).flex_shrink(1.).min_w(px(160.)).child(
+                Self::chip().w(px(400.)).flex_shrink(1.).min_w(px(160.)).child(
                     div()
                         .id("search-box")
                         .relative()
@@ -231,7 +237,7 @@ impl Shell {
                         .child(icon("search", 17., ink(SOFT)))
                         .child(div().flex_1().min_w_0().child(self.search.clone()))
                         .when(typed, |d| {
-                            d.child(icon_btn("clear-search", "close", "Wyczyść", ink(SOFT)).on_click(cx.listener(|this, _, _, cx| {
+                            d.child(icon_btn("clear-search", "close", "Clear", ink(SOFT)).on_click(cx.listener(|this, _, _, cx| {
                                 this.search.update(cx, |i, cx| i.set_text("", cx));
                                 this.run_search(cx);
                                 this.refresh_list(cx);
@@ -241,7 +247,7 @@ impl Shell {
             )
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .child(
-                self.chip("t-tools").child(
+                Self::chip().child(
                     div()
                         .relative()
                         .h_full()
@@ -252,11 +258,11 @@ impl Shell {
                         .child(
                             div()
                                 .relative()
-                                .child(icon_btn("n-down", "download", "Pobieranie", tint(&View::Downloads)).on_click(cx.listener(|this, _, _, cx| this.go(View::Downloads, cx))))
+                                .child(icon_btn("n-down", "download", "Downloads", tint(&View::Downloads)).on_click(cx.listener(|this, _, _, cx| this.go(View::Downloads, cx))))
                                 .when(busy > 0, |d| d.child(div().absolute().top(px(5.)).right(px(5.)).size(px(8.)).rounded_full().bg(accent))),
                         )
-                        .child(icon_btn("n-sound", "sound", "Dźwięk", tint(&View::Sound)).on_click(cx.listener(|this, _, _, cx| this.go(View::Sound, cx))))
-                        .child(icon_btn("n-set", "settings", "Ustawienia", tint(&View::Settings)).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx)))),
+                        .child(icon_btn("n-sound", "sound", "Sound", tint(&View::Sound)).on_click(cx.listener(|this, _, _, cx| this.go(View::Sound, cx))))
+                        .child(icon_btn("n-set", "settings", "Settings", tint(&View::Settings)).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx)))),
                 ),
             )
             .child(self.window_buttons())
@@ -285,12 +291,12 @@ impl Shell {
             .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
     }
 
-    /// One of a set of choices sitting in a shared dark groove.
+    /// One of a set of choices.
     fn segment(id: (&'static str, usize), label: &'static str, on: bool) -> Stateful<Div> {
         div()
             .id(id)
-            .h(px(30.))
-            .px(px(13.))
+            .h(px(32.))
+            .px(px(14.))
             .flex()
             .flex_none()
             .items_center()
@@ -299,18 +305,18 @@ impl Shell {
             .cursor_pointer()
             .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if on { black().opacity(0.88) } else { ink(SOFT) })
-            .map(|d| if on { d.bg(rgb(0xe9ebf0)) } else { d.hover(|s| s.bg(ink(0.07))) })
+            .text_color(if on { black().opacity(0.88) } else { ink(0.86) })
+            .map(|d| if on { d.bg(rgb(0xe9ebf0)) } else { d.bg(ink(0.07)).hover(|s| s.bg(ink(0.12))) })
             .child(label)
     }
 
-    fn groove() -> Div {
-        div().flex().flex_none().p(px(3.)).rounded_full().bg(ink(0.05))
+    fn choices() -> Div {
+        div().flex().flex_none().gap(px(8.))
     }
 
     fn sidebar(&self, cx: &mut Cx) -> Div {
         let shelf = |id: usize, label: &'static str, s: Shelf, cx: &mut Cx| {
-            Self::segment(("shelf", id), label, self.shelf == s).flex_1().px(px(4.)).on_click(cx.listener(move |this, _, _, cx| {
+            Self::segment(("shelf", id), label, self.shelf == s).when(self.side_w.0 < 240.0, |d| d.px(px(9.)).text_size(px(12.))).on_click(cx.listener(move |this, _, _, cx| {
                 this.shelf = s;
                 cx.notify();
             }))
@@ -320,7 +326,7 @@ impl Shell {
             Shelf::Albums => self.albums.len(),
             Shelf::Artists => self.artists.len(),
         };
-        div().relative().w(px(self.side_w.0)).flex_none().h_full().child(slab(&self.glass, "side", PANEL)).child(
+        surface().w(px(self.side_w.0)).flex_none().h_full().child(
             div()
                 .relative()
                 .size_full()
@@ -328,8 +334,8 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(self.nav_item(0, "home", "Start", View::Home, cx))
-                .child(self.nav_item(1, "search", "Szukaj", View::Search, cx))
+                .child(self.nav_item(0, "home", "Home", View::Home, cx))
+                .child(self.nav_item(1, "search", "Search", View::Search, cx))
                 .child(
                     div()
                         .mt(px(14.))
@@ -339,20 +345,21 @@ impl Shell {
                         .flex_none()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Biblioteka"))
-                        .child(icon_btn("new-pl", "plus", "Nowa playlista", ink(0.8)).on_click(cx.listener(|this, _, w, cx| this.open_dialog(Dialog::NewPlaylist(vec![]), w, cx)))),
+                        .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child("Library"))
+                        .child(icon_btn("new-pl", "plus", "New playlist", ink(0.8)).on_click(cx.listener(|this, _, w, cx| this.open_dialog(Dialog::NewPlaylist(vec![]), w, cx)))),
                 )
                 .child(
-                    Self::groove()
-                        .mb(px(8.))
-                        .child(shelf(0, "Playlisty", Shelf::Playlists, cx))
-                        .child(shelf(1, "Albumy", Shelf::Albums, cx))
-                        .child(shelf(2, "Artyści", Shelf::Artists, cx)),
+                    Self::choices()
+                        .px(px(6.))
+                        .mb(px(10.))
+                        .child(shelf(0, "Playlists", Shelf::Playlists, cx))
+                        .child(shelf(1, "Albums", Shelf::Albums, cx))
+                        .child(shelf(2, "Artists", Shelf::Artists, cx)),
                 )
                 .when(n == 0, |d| {
                     d.child(
-                        div().px(px(10.)).pt(px(6.)).flex().flex_col().items_start().gap(px(12.)).child(note("Tu pojawi się muzyka z Twojego dysku.")).child(
-                            pill("side-add", Some("folder"), "Dodaj folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
+                        div().px(px(10.)).pt(px(6.)).flex().flex_col().items_start().gap(px(12.)).child(note("Music from your computer will show up here.")).child(
+                            pill("side-add", Some("folder"), "Add folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))),
                         ),
                     )
                 })
@@ -367,35 +374,35 @@ impl Shell {
     fn shelf_row(&mut self, i: usize, cx: &mut Cx) -> Option<AnyElement> {
         let symbol = |name: &str, a: u32, b: u32| {
             div()
-                .size(px(44.))
+                .size(px(46.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(linear_gradient(145., linear_color_stop(rgb(a), 0.), linear_color_stop(rgb(b), 1.)))
                 .child(icon(name, 21., white()))
         };
         let (pic, title, sub, to) = match self.shelf {
-            Shelf::Playlists if i == 0 => (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Polubione".to_string(), songs(self.state.liked.len()), View::Liked),
-            Shelf::Playlists if i == 1 => (symbol("songs", 0x1f6fe5, 0x3cc3d8), "Moje pliki".into(), songs(self.lib.len()), View::Songs),
+            Shelf::Playlists if i == 0 => (symbol("heart-on", 0x6b5cff, 0x9fd0ff), "Liked songs".to_string(), format!("Playlist · {}", songs(self.state.liked.len())), View::Liked),
+            Shelf::Playlists if i == 1 => (symbol("songs", 0x1f6fe5, 0x3cc3d8), "Local files".into(), songs(self.lib.len()), View::Songs),
             Shelf::Playlists => {
                 let p = self.state.playlists.get(i - 2)?;
                 let (id, name, n) = (p.id, p.name.clone(), p.tracks.len());
                 let first = p.tracks.first().map(|t| (t.cover.clone(), t.album_key()));
                 let pic = match first {
-                    Some((c, key)) => art(self.cover(c.as_deref()), &key, 44., 10., false),
+                    Some((c, key)) => art(self.cover(c.as_deref()), &key, 46., 8., false),
                     None => symbol("list", 0x4a5264, 0x333a48),
                 };
-                (pic, name, songs(n), View::Playlist(id))
+                (pic, name, format!("Playlist · {}", songs(n)), View::Playlist(id))
             }
             Shelf::Albums => {
                 let a = self.albums.get(i)?.clone();
-                (art(self.cover(a.cover.as_deref()), &a.key, 44., 10., false), a.title, a.artist, View::Album(a.key))
+                (art(self.cover(a.cover.as_deref()), &a.key, 46., 8., false), a.title, a.artist, View::Album(a.key))
             }
             Shelf::Artists => {
                 let (name, n, c) = self.artists.get(i)?.clone();
-                (art(self.cover(c.as_deref()), &name, 44., 22., false), name.clone(), songs(n), View::Artist(name))
+                (art(self.cover(c.as_deref()), &name, 46., 23., false), name.clone(), songs(n), View::Artist(name))
             }
         };
         let on = self.view == to;
@@ -429,11 +436,11 @@ impl Shell {
         }
         let t2 = t.clone();
         match self.downloads.state(&t.id) {
-            Some(JobState::Waiting) => div().w(px(34.)).text_size(px(12.)).text_color(ink(SOFT)).child("czeka").into_any_element(),
+            Some(JobState::Waiting) => div().w(px(34.)).text_size(px(12.)).text_color(ink(SOFT)).child("wait").into_any_element(),
             Some(JobState::Running(p)) => {
                 div().w(px(34.)).text_size(px(12.)).text_color(self.accent()).child(format!("{:.0}%", p * 100.0)).into_any_element()
             }
-            _ => icon_btn(SharedString::from(format!("dl-{}", t.id)), "download", "Pobierz", ink(0.75))
+            _ => icon_btn(SharedString::from(format!("dl-{}", t.id)), "download", "Download", ink(0.75))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.download(vec![t2.clone()], cx)
@@ -449,6 +456,9 @@ impl Shell {
         let liked = self.is_liked(&t.id);
         let (t1, t2, t3) = (t.clone(), t.clone(), t.clone());
         let album = t.album.clone();
+        // A finished or running download stays in view, the button for starting one does not.
+        let quiet = t.can_download() && self.downloaded(t).is_none() && !matches!(self.downloads.state(&t.id), Some(JobState::Waiting | JobState::Running(_)));
+        let mark = self.state_mark(t, cx);
         div()
             .id(("row", ix))
             .group("row")
@@ -458,9 +468,9 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(12.))
-            .rounded(px(14.))
+            .rounded(px(CORNER))
             .cursor_pointer()
-            .map(|d| if current { d.bg(ink(0.1)) } else { d.hover(|s| s.bg(ink(0.065))) })
+            .map(|d| if current { d.bg(ink(0.05)) } else { d.hover(|s| s.bg(ink(0.05))) })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.current.as_ref().is_some_and(|c| c.id == t1.id) && !this.restored {
                     this.toggle(cx);
@@ -482,7 +492,7 @@ impl Shell {
                         ),
                     )
                 } else {
-                    d.child(art(cover, &t.album_key(), 40., 9., false))
+                    d.child(art(cover, &t.album_key(), 44., 7., false))
                 }
             })
             .child(
@@ -500,19 +510,22 @@ impl Shell {
                     .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(t.artist.clone())),
             )
             .when(!numbered && self.page_w > 780.0, |d| d.child(div().w(relative(0.24)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(album)))
-            .child(div().w(px(86.)).flex_none().truncate().text_size(px(12.)).text_color(ink(SOFT)).child(t.quality()))
-            .child(self.state_mark(t, cx))
+            .when(self.page_w > 560.0, |d| {
+                d.child(div().w(px(86.)).flex_none().truncate().text_size(px(12.)).text_color(ink(FAINT)).child(if t.lossless() { t.quality() } else { String::new() }))
+            })
+            .child(div().w(px(34.)).flex_none().when(quiet, |d| d.invisible().group_hover("row", |s| s.visible())).child(mark))
             .child(
-                icon_btn(("like", ix), if liked { "heart-on" } else { "heart" }, if liked { "Usuń z polubionych" } else { "Polub" }, if liked { accent } else { ink(FAINT) })
+                icon_btn(("like", ix), if liked { "heart-on" } else { "heart" }, if liked { "Remove from liked" } else { "Like" }, if liked { accent } else { ink(FAINT) })
+                    .when(!liked, |d| d.invisible().group_hover("row", |s| s.visible()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.like(&t3, cx)
                     })),
             )
-            .child(div().w(px(46.)).flex().justify_end().text_size(px(13.)).text_color(ink(SOFT)).child(if t.secs > 0.0 { clock(t.secs) } else { "–".into() }))
+            .child(div().w(px(46.)).flex().justify_end().text_size(px(13.)).text_color(ink(SOFT)).child(if t.secs > 0.0 { clock(t.secs) } else { "-".into() }))
             .child({
                 let t = t.clone();
-                icon_btn(("more", ix), "dots", "Więcej", ink(FAINT)).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                icon_btn(("more", ix), "dots", "More", ink(0.8)).invisible().group_hover("row", |s| s.visible()).on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     this.menu = Some(Menu { track: t.clone(), at: e.position(), queue_ix: None });
                     cx.notify();
@@ -544,13 +557,13 @@ impl Shell {
             .flex()
             .flex_wrap()
             .gap(px(10.))
-            .child(pill("play-all", Some("play"), "Odtwórz", true).on_click(cx.listener(move |this, _, _, cx| {
+            .child(pill("play-all", Some("play"), "Play", true).on_click(cx.listener(move |this, _, _, cx| {
                 this.state.shuffle = false;
                 this.play_list((*a).clone(), 0, cx)
             })))
-            .child(pill("shuffle-all", Some("shuffle"), "Losowo", false).on_click(cx.listener(move |this, _, _, cx| this.play_shuffled((*b).clone(), cx))))
+            .child(pill("shuffle-all", Some("shuffle"), "Shuffle", false).on_click(cx.listener(move |this, _, _, cx| this.play_shuffled((*b).clone(), cx))))
             .when(remote, |d| {
-                d.child(pill("dl-all", Some("download"), "Pobierz wszystko", false).on_click(cx.listener(move |this, _, _, cx| this.download((*c).clone(), cx))))
+                d.child(pill("dl-all", Some("download"), "Download all", false).on_click(cx.listener(move |this, _, _, cx| this.download((*c).clone(), cx))))
             })
     }
 
@@ -590,14 +603,12 @@ impl Shell {
             .flex_none()
             .cursor_pointer()
             .child(
-                div().relative().child(art(cover, key, w, 16., true).shadow_md()).child(
+                div().relative().child(art(cover, key, w, CORNER, true)).child(
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(px(16.))
-                        .border_1()
-                        .border_color(ink(0.09))
-                        .group_hover(group.clone(), |s| s.bg(ink(0.05)).border_color(ink(0.2))),
+                        .rounded(px(CORNER))
+                        .group_hover(group.clone(), |s| s.bg(ink(0.06))),
                 )
                 .when(id.0 == "pop", |d| {
                     let pause = on && self.status.playing;
@@ -677,25 +688,25 @@ impl Shell {
         match self.view.clone() {
             View::Home => self.home(cx),
             View::Search => self.search_page(cx),
-            View::Songs => self.list_page("Moje pliki", "Biblioteka jest pusta. Dodaj folder w Ustawieniach albo upuść go na okno.", cx),
-            View::Liked => self.list_page("Polubione", "Kliknij serce przy utworze, a pojawi się tutaj.", cx),
+            View::Songs => self.list_page("Local files", "Your library is empty. Add a folder in Settings, or drop one on this window.", cx),
+            View::Liked => self.list_page("Liked songs", "Songs you like will show up here.", cx),
             View::Albums => {
-                let sub = if self.albums.is_empty() { "Biblioteka jest pusta. Dodaj folder w Ustawieniach.".to_string() } else { format!("W bibliotece: {}", self.albums.len()) };
+                let sub = if self.albums.is_empty() { "Your library is empty. Add a folder in Settings.".to_string() } else { format!("{} in your library", self.albums.len()) };
                 let grid = self.album_grid(cx);
-                div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(div().child(heading("Albumy")).child(note(sub))).child(grid).into_any_element()
+                div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(div().child(heading("Albums")).child(note(sub))).child(grid).into_any_element()
             }
             View::Popular => self.popular_page(cx),
             View::Playlist(id) => self.playlist_page(id, cx),
-            View::Artist(a) => self.list_page(&a, "Brak utworów w bibliotece.", cx),
+            View::Artist(a) => self.list_page(&a, "No songs in your library.", cx),
             View::Album(k) => {
                 let Some(a) = self.albums.iter().find(|a| a.key == k).cloned() else {
-                    return note("Tego albumu nie ma już w bibliotece.").into_any_element();
+                    return note("This album is no longer in your library.").into_any_element();
                 };
                 self.album_page(&a.title, &a.artist, a.year, a.cover.as_deref(), &a.key, None, cx)
             }
             View::Remote(a) => {
                 let status = match &self.remote {
-                    Fetch::Loading | Fetch::Idle => Some("Wczytuję listę utworów…".to_string()),
+                    Fetch::Loading | Fetch::Idle => Some("Loading songs…".to_string()),
                     Fetch::Failed(e) => Some(e.clone()),
                     Fetch::Ready(_) => None,
                 };
@@ -713,7 +724,7 @@ impl Shell {
     }
 
     fn genres(&self, cx: &mut Cx) -> Div {
-        div().flex().flex_none().child(Self::groove().flex_shrink(1.).min_w_0().flex_wrap().rounded(px(19.)).children(sources::GENRES.iter().enumerate().map(|(i, g)| {
+        div().flex().flex_none().child(Self::choices().flex_shrink(1.).min_w_0().flex_wrap().children(sources::GENRES.iter().enumerate().map(|(i, g)| {
             Self::segment(("genre", i), g.0, self.genre == i).on_click(cx.listener(move |this, _, _, cx| {
                 this.load_popular(i);
                 this.refresh_list(cx);
@@ -724,7 +735,7 @@ impl Shell {
     fn shelf_head(title: &'static str, id: &'static str) -> (Div, Stateful<Div>) {
         (
             div().flex().flex_none().items_center().justify_between().child(section(title)),
-            div().id(id).px(px(10.)).py(px(4.)).rounded_full().cursor_pointer().text_size(px(13.)).text_color(ink(SOFT)).hover(|s| s.bg(ink(0.08)).text_color(ink(TEXT))).child("Pokaż wszystko"),
+            div().id(id).px(px(10.)).py(px(4.)).rounded_full().cursor_pointer().text_size(px(13.)).text_color(ink(SOFT)).hover(|s| s.bg(ink(0.08)).text_color(ink(TEXT))).child("Show all"),
         )
     }
 
@@ -734,7 +745,7 @@ impl Shell {
         div().flex().flex_none().flex_wrap().gap_x(px(GAP)).gap_y(px(20.)).children((0..n * rows).map(|_| {
             div()
                 .w(px(w))
-                .child(div().size(px(w)).rounded(px(16.)).bg(ink(0.06)))
+                .child(div().size(px(w)).rounded(px(CORNER)).bg(ink(0.06)))
                 .child(div().mt(px(12.)).h(px(12.)).w(relative(0.7)).rounded_full().bg(ink(0.06)))
                 .child(div().mt(px(9.)).mb(px(5.)).h(px(10.)).w(relative(0.45)).rounded_full().bg(ink(0.045)))
         }))
@@ -746,8 +757,8 @@ impl Shell {
             .flex_col()
             .items_start()
             .gap(px(12.))
-            .child(note(format!("Nie udało się wczytać: {e}")))
-            .child(pill(id, None, "Spróbuj ponownie", false).on_click(cx.listener(move |this, _, _, cx| {
+            .child(note(format!("Couldn't load this: {e}")))
+            .child(pill(id, None, "Try again", false).on_click(cx.listener(move |this, _, _, cx| {
                 f(this, cx);
                 cx.notify();
             })))
@@ -760,7 +771,7 @@ impl Shell {
             _ => return self.blanks(2).into_any_element(),
         };
         if list.is_empty() {
-            return note("W tym gatunku nic teraz nie ma. Wybierz inny.").into_any_element();
+            return note("Nothing here right now. Try another genre.").into_any_element();
         }
         let n = self.fit().0 * 2;
         let cards = list
@@ -795,7 +806,7 @@ impl Shell {
         let body = match &self.popular {
             Fetch::Failed(e) => self.retry("re-pop2", &e.clone(), cx, |s, _| s.load_popular(s.genre)).into_any_element(),
             Fetch::Ready(_) => self.track_list(false, cx),
-            _ => note("Wczytuję…").into_any_element(),
+            _ => note("Loading…").into_any_element(),
         };
         div()
             .flex_1()
@@ -803,7 +814,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(heading("Popularne w tym tygodniu"))
+            .child(heading("Popular this week"))
             .child(self.genres(cx))
             .when(!self.list.is_empty(), |d| d.child(self.list_actions(cx)))
             .child(body)
@@ -812,13 +823,13 @@ impl Shell {
 
     fn home(&mut self, cx: &mut Cx) -> AnyElement {
         let mut page = Self::scroll("home").child(heading(match local_hour() {
-            5..18 => "Dzień dobry",
-            _ => "Dobry wieczór",
+            5..18 => "Good morning",
+            _ => "Good evening",
         }));
 
-        let recent: Vec<Track> = self.state.recent.iter().take(if self.page_w > 760.0 { 6 } else { 4 }).cloned().collect();
+        let recent: Vec<Track> = self.state.recent.iter().take(if self.page_w > 760.0 { 8 } else { 4 }).cloned().collect();
         if recent.len() > 1 {
-            let cols = if self.page_w > 760.0 { 3.0 } else { 2.0 };
+            let cols = if self.page_w > 760.0 { 4.0 } else { 2.0 };
             let w = ((self.page_w - 10.0 * (cols - 1.0)) / cols).floor();
             let tiles: Vec<_> = recent
                 .iter()
@@ -830,17 +841,17 @@ impl Shell {
                     div()
                         .id(("recent", i))
                         .w(px(w))
-                        .h(px(62.))
-                        .pr(px(14.))
+                        .h(px(56.))
+                        .pr(px(12.))
                         .flex()
                         .items_center()
                         .gap(px(13.))
-                        .rounded(px(14.))
+                        .rounded(px(CORNER))
                         .overflow_hidden()
-                        .bg(ink(0.06))
+                        .bg(ink(0.065))
                         .cursor_pointer()
                         .hover(|s| s.bg(ink(0.13)))
-                        .child(art(cover, &t.album_key(), 62., 14., false))
+                        .child(art(cover, &t.album_key(), 56., CORNER, false))
                         .child(two_lines(t.title.clone(), t.artist.clone(), color))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let r: Vec<Track> = this.state.recent.clone();
@@ -851,7 +862,7 @@ impl Shell {
             page = page.child(div().flex().flex_none().flex_wrap().gap(px(10.)).children(tiles));
         }
 
-        let (head, all) = Self::shelf_head("Popularne w tym tygodniu", "all-pop");
+        let (head, all) = Self::shelf_head("Popular this week", "all-pop");
         let cards = self.popular_cards(cx);
         page = page.child(
             div()
@@ -869,7 +880,7 @@ impl Shell {
             new.sort_by_key(|i| std::cmp::Reverse(self.albums[*i].added));
             new.truncate(self.fit().0);
             let cards = self.album_cards("new", new, cx);
-            let (head, all) = Self::shelf_head("Twoje albumy", "all-alb");
+            let (head, all) = Self::shelf_head("Your albums", "all-alb");
             page = page.child(
                 div().flex().flex_col().flex_none().gap(px(14.)).child(head.child(all.on_click(cx.listener(|this, _, _, cx| this.go(View::Albums, cx))))).child(cards),
             );
@@ -884,7 +895,7 @@ impl Shell {
             _ => Some(self.blanks(1)),
         };
         if let Some(shows) = shows {
-            let (head, all) = Self::shelf_head("Koncerty w jakości FLAC", "all-live");
+            let (head, all) = Self::shelf_head("Live concerts in FLAC", "all-live");
             page = page.child(
                 div()
                     .flex()
@@ -905,30 +916,31 @@ impl Shell {
 
     fn search_page(&mut self, cx: &mut Cx) -> AnyElement {
         let empty = self.search.read(cx).text().trim().is_empty();
-        let tabs = [("Utwory", Tab::Online), ("Koncerty FLAC", Tab::Concerts), ("Moja muzyka", Tab::Mine), ("Mój serwer", Tab::Server)];
-        let head = div().flex().flex_none().child(Self::groove().children(tabs.into_iter().enumerate().map(|(i, (label, tab))| {
+        let tabs = [("Songs", Tab::Online), ("Concerts", Tab::Concerts), ("Local files", Tab::Mine), ("My server", Tab::Server)];
+        let head = div().flex().flex_none().child(Self::choices().children(tabs.into_iter().enumerate().map(|(i, (label, tab))| {
             Self::segment(("tab", i), label, self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = tab;
+                this.run_search(cx);
                 this.refresh_list(cx);
             }))
         })));
         let body = match self.tab {
             Tab::Online => match &self.online {
                 Fetch::Failed(e) => self.retry("re-search", &e.clone(), cx, |s, cx| s.run_search(cx)).into_any_element(),
-                Fetch::Ready(l) if l.is_empty() => note("Brak wyników. Są tu niezależni artyści z Audius, więc wielkich wytwórni możesz nie znaleźć.").into_any_element(),
-                Fetch::Ready(_) => self.track_list(false, cx),
-                _ => note("Szukam…").into_any_element(),
+                Fetch::Ready(_) if self.list.is_empty() => note("No results. This searches independent artists on Audius, so major-label songs may be missing.").into_any_element(),
+                _ if !self.list.is_empty() => self.track_list(false, cx),
+                _ => note("Searching…").into_any_element(),
             },
-            Tab::Mine if empty => note("Pisz, a wyniki pojawią się od razu. Polskie znaki nie mają znaczenia.").into_any_element(),
-            Tab::Mine if self.list.is_empty() => note("Brak wyników w Twoich plikach.").into_any_element(),
+            Tab::Mine if empty => note("Start typing to search your files.").into_any_element(),
+            Tab::Mine if self.list.is_empty() => note("No results in your files.").into_any_element(),
             Tab::Mine => self.track_list(false, cx),
             Tab::Concerts => match std::mem::replace(&mut self.archive, Fetch::Idle) {
                 Fetch::Ready(l) => {
                     let el = Self::scroll("archive")
                         .child(note(if l.is_empty() {
-                            "Nic nie znaleziono. Spróbuj nazwy zespołu lub miejsca."
+                            "No results. Try the name of a band or a venue."
                         } else {
-                            "Nagrania z Internet Archive, udostępnione za zgodą zespołów do prywatnego słuchania. Wszystkie we FLAC."
+                            "Recordings from the Internet Archive, shared with the bands' permission for personal listening. All in FLAC."
                         }))
                         .child(self.remote_cards("ia", &l, cx))
                         .into_any_element();
@@ -942,7 +954,7 @@ impl Shell {
                 }
                 f => {
                     self.archive = f;
-                    note("Szukam…").into_any_element()
+                    note("Searching…").into_any_element()
                 }
             },
             Tab::Server => match std::mem::replace(&mut self.server, Fetch::Idle) {
@@ -958,7 +970,7 @@ impl Shell {
                         rows
                     };
                     let el = Self::scroll("server")
-                        .when(albums.is_empty() && tracks.is_empty(), |d| d.child(note("Nic nie znaleziono.")))
+                        .when(albums.is_empty() && tracks.is_empty(), |d| d.child(note("No results.")))
                         .child(self.remote_cards("ss", &albums, cx))
                         .child(div().children(rows))
                         .into_any_element();
@@ -972,15 +984,15 @@ impl Shell {
                 }
                 Fetch::Loading => {
                     self.server = Fetch::Loading;
-                    note("Szukam…").into_any_element()
+                    note("Searching…").into_any_element()
                 }
                 Fetch::Idle => div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(14.))
-                    .child(note("Połącz Navidrome, Gonic lub inny serwer zgodny z Subsonic, żeby mieć swoją kolekcję wszędzie."))
-                    .child(pill("to-settings", None, "Połącz serwer", true).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx))))
+                    .child(note("Connect Navidrome, Gonic or another Subsonic-compatible server to play your own collection."))
+                    .child(pill("to-settings", None, "Connect a server", true).on_click(cx.listener(|this, _, _, cx| this.go(View::Settings, cx))))
                     .into_any_element(),
             },
         };
@@ -991,7 +1003,7 @@ impl Shell {
 
     fn playlist_page(&mut self, id: u64, cx: &mut Cx) -> AnyElement {
         let name = self.state.playlists.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_default();
-        let list = self.list_page(&name, "Pusta. Dodaj utwory z menu pod prawym przyciskiem myszy.", cx);
+        let list = self.list_page(&name, "This playlist is empty. Right-click a song to add it.", cx);
         div()
             .relative()
             .flex_1()
@@ -1006,8 +1018,8 @@ impl Shell {
                     .right_0()
                     .flex()
                     .gap(px(8.))
-                    .child(pill("pl-rename", None, "Zmień nazwę", false).on_click(cx.listener(move |this, _, w, cx| this.open_dialog(Dialog::Rename(id), w, cx))))
-                    .child(icon_btn("pl-del", "trash", "Usuń playlistę", ink(0.8)).on_click(cx.listener(move |this, _, w, cx| this.open_dialog(Dialog::Delete(id), w, cx)))),
+                    .child(pill("pl-rename", None, "Rename", false).on_click(cx.listener(move |this, _, w, cx| this.open_dialog(Dialog::Rename(id), w, cx))))
+                    .child(icon_btn("pl-del", "trash", "Delete playlist", ink(0.8)).on_click(cx.listener(move |this, _, w, cx| this.open_dialog(Dialog::Delete(id), w, cx)))),
             )
             .into_any_element()
     }
@@ -1035,7 +1047,7 @@ impl Shell {
                     .flex_none()
                     .gap(px(22.))
                     .items_end()
-                    .child(art(cover, key, 156., 20., true).shadow_lg())
+                    .child(art(cover, key, 176., CORNER, true).shadow_lg())
                     .child(
                         div()
                             .flex_1()
@@ -1043,7 +1055,7 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .child(div().text_size(px(26.)).line_height(px(32.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).line_clamp(2).child(title.to_string()))
+                            .child(div().text_size(px(34.)).line_height(px(42.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).line_clamp(2).child(title.to_string()))
                             .child(note(facts.join(" · ")))
                             .when(loaded, |d| d.child(self.list_actions(cx).mt(px(4.)))),
                     ),
@@ -1063,9 +1075,9 @@ impl Shell {
             .map(|(i, j)| {
                 let cover = self.cover(j.track.cover.as_deref());
                 let (text, frac) = match &j.state {
-                    JobState::Waiting => ("Czeka w kolejce".to_string(), None),
+                    JobState::Waiting => ("Waiting".to_string(), None),
                     JobState::Running(p) => (format!("{:.0}%", p * 100.0), Some(*p)),
-                    JobState::Done(_) => ("Pobrane i sprawdzone".into(), None),
+                    JobState::Done(_) => ("Downloaded and verified".into(), None),
                     JobState::Failed(e) => (e.clone(), None),
                 };
                 let (id, t) = (j.track.id.clone(), j.track.clone());
@@ -1087,10 +1099,10 @@ impl Shell {
                             .children(frac.map(|p| div().mt(px(5.)).h(px(4.)).rounded_full().bg(ink(0.16)).child(div().h_full().w(relative(p)).rounded_full().bg(accent)))),
                     )
                     .when(failed, |d| {
-                        d.child(pill(("retry", i), None, "Ponów", false).on_click(cx.listener(move |this, _, _, cx| this.download(vec![t.clone()], cx))))
+                        d.child(pill(("retry", i), None, "Retry", false).on_click(cx.listener(move |this, _, _, cx| this.download(vec![t.clone()], cx))))
                     })
-                    .children(path.map(|p| icon_btn(("reveal", i), "folder", "Pokaż w folderze", ink(0.75)).on_click(move |_, _, cx| cx.reveal_path(&p))))
-                    .child(icon_btn(("cancel", i), "close", "Usuń z listy", ink(0.75)).on_click(cx.listener(move |this, _, _, cx| {
+                    .children(path.map(|p| icon_btn(("reveal", i), "folder", "Show in folder", ink(0.75)).on_click(move |_, _, cx| cx.reveal_path(&p))))
+                    .child(icon_btn(("cancel", i), "close", "Remove from list", ink(0.75)).on_click(cx.listener(move |this, _, _, cx| {
                         this.downloads.cancel(&id);
                         cx.notify();
                     })))
@@ -1104,15 +1116,15 @@ impl Shell {
                     .justify_between()
                     .items_start()
                     .gap(px(16.))
-                    .child(div().flex_1().min_w_0().child(heading("Pobieranie")).child(note(format!("Pliki trafiają do {}", self.download_dir().display()))))
+                    .child(div().flex_1().min_w_0().child(heading("Downloads")).child(note(format!("Saved to {}", self.download_dir().display()))))
                     .when(done, |d| {
-                        d.child(pill("dl-clear", None, "Wyczyść zakończone", false).on_click(cx.listener(|this, _, _, cx| {
+                        d.child(pill("dl-clear", None, "Clear finished", false).on_click(cx.listener(|this, _, _, cx| {
                             this.downloads.clear_finished();
                             cx.notify();
                         })))
                     }),
             )
-            .when(empty, |d| d.child(note("Nic się teraz nie pobiera. Ikonę pobierania znajdziesz przy koncertach, utworach z serwera i tych, które artysta pozwala pobrać.")))
+            .when(empty, |d| d.child(note("Nothing is downloading. You can download concerts, songs from your server and songs the artist allows.")))
             .child(div().children(rows))
             .into_any_element()
     }
@@ -1153,10 +1165,10 @@ impl Shell {
                 let khz = |r: u32| format!("{} kHz", r as f64 / 1000.0);
                 let mut work = vec![];
                 if p.resampled {
-                    work.push(format!("Konwersja do {}", khz(p.rate)));
+                    work.push(format!("Converted to {}", khz(p.rate)));
                 }
                 if dsp.eq_active() {
-                    work.push("korektor".into());
+                    work.push("equalizer".into());
                 }
                 if dsp.crossfeed {
                     work.push("crossfeed".into());
@@ -1165,9 +1177,9 @@ impl Shell {
                     work.push("ReplayGain".into());
                 }
                 if dsp.volume_gain() != 1.0 {
-                    work.push("głośność".into());
+                    work.push("volume".into());
                 }
-                let bits = s.bits.map(|b| format!("{b} bit, ")).unwrap_or_else(|| "stratny, ".into());
+                let bits = s.bits.map(|b| format!("{b} bit, ")).unwrap_or_else(|| "lossy, ".into());
                 div()
                     .flex()
                     .flex_col()
@@ -1176,9 +1188,9 @@ impl Shell {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .child(step("Źródło", format!("{} {bits}{}", s.codec.to_uppercase(), khz(s.rate))))
-                            .child(step("Obróbka", if work.is_empty() { "Brak".into() } else { format!("{}, 64 bit", work.join(", ")) }))
-                            .child(step("Wyjście", format!("{}, {}, {}", if p.exclusive { "Exclusive" } else { "Współdzielone" }, p.bits, khz(p.rate)))),
+                            .child(step("Source", format!("{} {bits}{}", s.codec.to_uppercase(), khz(s.rate))))
+                            .child(step("Processing", if work.is_empty() { "None".into() } else { format!("{}, 64 bit", work.join(", ")) }))
+                            .child(step("Output", format!("{}, {}, {}", if p.exclusive { "Exclusive" } else { "Shared" }, p.bits, khz(p.rate)))),
                     )
                     .child(
                         div()
@@ -1189,22 +1201,22 @@ impl Shell {
                             .text_color(if p.bit_perfect { accent } else { ink(SOFT) })
                             .when(p.bit_perfect, |d| d.child(icon("check", 17., accent)))
                             .child(if p.bit_perfect {
-                                "Bit-perfect: do przetwornika trafiają dokładnie te próbki, które są w pliku."
+                                "Bit-perfect: your DAC gets exactly the samples in the file."
                             } else if !p.exclusive {
-                                "Dźwięk przechodzi przez mikser Windows. Włącz tryb exclusive, żeby go ominąć."
+                                "Sound goes through the Windows mixer. Turn on exclusive mode to bypass it."
                             } else if s.bits.is_none() {
-                                "Plik jest stratny. Pełną jakość da wersja FLAC."
+                                "This file is lossy. Look for a FLAC version for full quality."
                             } else if p.resampled && !out.upsample {
-                                "Urządzenie nie przyjmuje częstotliwości tego pliku, więc dźwięk jest przeliczany do najbliższej, którą obsługuje."
+                                "Your device doesn't accept this file's sample rate, so it's converted to the closest one it supports."
                             } else {
-                                "Dźwięk jest przetwarzany. Dla bit-perfect ustaw pełną głośność i wyłącz efekty."
+                                "Sound is being processed. For bit-perfect output, set full volume and turn off effects."
                             }),
                     )
             }
-            _ => note("Włącz utwór, żeby zobaczyć, co dzieje się z dźwiękiem po drodze."),
+            _ => note("Play something to see what happens to the sound on its way out."),
         };
 
-        let mut devices = vec![(None, "Domyślne urządzenie Windows".to_string())];
+        let mut devices = vec![(None, "Windows default device".to_string())];
         devices.extend(self.devices.iter().map(|d| (Some(d.id.clone()), d.name.clone())));
         let devices: Vec<_> = devices
             .into_iter()
@@ -1273,11 +1285,11 @@ impl Shell {
             })
             .collect();
         const PRESETS: [(&str, [f64; 10]); 5] = [
-            ("Płaski", [0.0; 10]),
-            ("Więcej basu", [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            ("Wokal", [-2.0, -1.5, -1.0, 0.5, 2.0, 3.0, 3.0, 2.0, 0.5, 0.0]),
-            ("Jasny", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.5, 2.5, 3.5, 4.0]),
-            ("Cicho", [5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.5, 1.5, 3.0, 4.0]),
+            ("Flat", [0.0; 10]),
+            ("Bass boost", [6.0, 5.0, 3.5, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            ("Vocals", [-2.0, -1.5, -1.0, 0.5, 2.0, 3.0, 3.0, 2.0, 0.5, 0.0]),
+            ("Bright", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.5, 2.5, 3.5, 4.0]),
+            ("Low volume", [5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.5, 1.5, 3.0, 4.0]),
         ];
         let presets: Vec<_> = PRESETS
             .iter()
@@ -1294,31 +1306,31 @@ impl Shell {
 
         Self::scroll("sound")
             .gap(px(26.))
-            .child(div().flex().flex_col().gap(px(14.)).child(heading("Dźwięk")).child(path))
+            .child(div().flex().flex_col().gap(px(14.)).child(heading("Sound")).child(path))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(section("Wyjście"))
+                    .child(section("Output"))
                     .child(self.option(
-                        "Tryb exclusive",
-                        "Omija mikser Windows i ustawia przetwornik na częstotliwość utworu. Inne programy milkną na czas grania.",
+                        "Exclusive mode",
+                        "Bypasses the Windows mixer and matches your DAC to the song. Other apps go silent while music plays.",
                         switch("sw-ex", out.exclusive).on_click(cx.listener(|this, _, _, cx| {
                             this.state.output.exclusive ^= true;
                             this.push_output();
                             cx.notify();
                         })),
                     ))
-                    .child(self.option(
+                    .children(out.exclusive.then(|| self.option(
                         "Upsampling",
-                        "Przelicza do najwyższej wielokrotności, jaką przyjmie przetwornik (filtr sinc, 64 bit). Pomaga części DAC-ów, ale wyłącza bit-perfect.",
+                        "Converts to the highest multiple your DAC accepts (64-bit sinc filter). Helps some DACs, but output is no longer bit-perfect.",
                         switch("sw-up", out.upsample).on_click(cx.listener(|this, _, _, cx| {
                             this.state.output.upsample ^= true;
                             this.push_output();
                             cx.notify();
                         })),
-                    ))
+                    )))
                     .child(div().flex().flex_col().gap(px(2.)).children(devices)),
             )
             .child(
@@ -1326,10 +1338,10 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(section("Brzmienie"))
+                    .child(section("Effects"))
                     .child(self.option(
-                        "Wyrównanie głośności",
-                        "Używa znaczników ReplayGain z plików, bez kompresji dynamiki.",
+                        "Volume levelling",
+                        "Uses ReplayGain tags in your files, without compressing dynamics.",
                         switch("sw-rg", dsp.replay_gain).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.replay_gain ^= true;
                             this.push_dsp();
@@ -1337,8 +1349,8 @@ impl Shell {
                         })),
                     ))
                     .child(self.option(
-                        "Crossfeed do słuchawek",
-                        "Miesza odrobinę kanałów jak przy słuchaniu z kolumn. Mniej męczy w starych, szerokich nagraniach.",
+                        "Headphone crossfeed",
+                        "Blends a little of each channel into the other, as with speakers. Easier on the ears with wide old recordings.",
                         switch("sw-cf", dsp.crossfeed).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.crossfeed ^= true;
                             this.push_dsp();
@@ -1346,8 +1358,8 @@ impl Shell {
                         })),
                     ))
                     .child(self.option(
-                        "Korektor",
-                        "Dziesięć pasm po ±12 dB. Zapas na przesterowanie dobiera się sam.",
+                        "Equalizer",
+                        "Ten bands, ±12 dB each. Headroom is set automatically to avoid clipping.",
                         switch("sw-eq", dsp.eq_on).on_click(cx.listener(|this, _, _, cx| {
                             this.state.dsp.eq_on ^= true;
                             this.push_dsp();
@@ -1380,7 +1392,7 @@ impl Shell {
                     .text_color(ink(TEXT))
                     .child(icon("folder", 17., ink(SOFT)))
                     .child(div().flex_1().min_w_0().truncate().child(f.display().to_string()))
-                    .child(icon_btn(("rm-folder", i), "close", "Usuń z biblioteki (pliki zostają)", ink(0.75)).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(icon_btn(("rm-folder", i), "close", "Remove from library (files stay)", ink(0.75)).on_click(cx.listener(move |this, _, _, cx| {
                         if i < this.state.folders.len() {
                             this.state.folders.remove(i);
                             this.dirty = true;
@@ -1391,10 +1403,10 @@ impl Shell {
             .collect();
         let connected = self.state.server.is_some();
         let login_note = match &self.login_state {
-            Fetch::Loading => "Łączę…".to_string(),
+            Fetch::Loading => "Connecting…".to_string(),
             Fetch::Failed(e) => e.clone(),
-            _ if connected => "Połączono. Szukaj w zakładce Mój serwer.".into(),
-            _ => "Navidrome, Gonic, Airsonic i inne zgodne z Subsonic. Hasło trzyma Menedżer poświadczeń Windows.".into(),
+            _ if connected => "Connected. Search it under My server.".into(),
+            _ => "Navidrome, Gonic, Airsonic and other Subsonic-compatible servers. Your password is kept in Windows Credential Manager.".into(),
         };
         let sleeping = self.sleep_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60));
         let timers: Vec<_> = [15u64, 30, 60, 90]
@@ -1408,29 +1420,29 @@ impl Shell {
             })
             .collect();
         let keys = [
-            ("Spacja", "odtwarzaj lub zatrzymaj"),
-            ("← →", "przewiń o 5 sekund"),
-            ("Ctrl + ← →", "poprzedni lub następny utwór"),
-            ("↑ ↓, M", "głośność, wyciszenie"),
-            ("S, R, L", "losowo, powtarzanie, polub"),
-            ("Ctrl + F", "szukaj"),
+            ("Space", "play or pause"),
+            ("← →", "skip 5 seconds"),
+            ("Ctrl + ← →", "previous or next song"),
+            ("↑ ↓, M", "volume, mute"),
+            ("S, R, L", "shuffle, repeat, like"),
+            ("Ctrl + F", "search"),
         ];
         Self::scroll("settings")
             .gap(px(28.))
-            .child(heading("Ustawienia"))
+            .child(heading("Settings"))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(section("Foldery z muzyką"))
+                    .child(section("Music folders"))
                     .children(folders)
                     .child(
                         div()
                             .flex()
                             .gap(px(10.))
-                            .child(pill("add-folder", Some("plus"), "Dodaj folder", true).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))))
-                            .child(pill("rescan", None, if self.scanning { "Przeglądam…" } else { "Odśwież bibliotekę" }, false).on_click(cx.listener(|this, _, _, cx| {
+                            .child(pill("add-folder", Some("plus"), "Add folder", true).on_click(cx.listener(|this, _, _, cx| this.pick_folder(false, cx))))
+                            .child(pill("rescan", None, if self.scanning { "Scanning…" } else { "Rescan library" }, false).on_click(cx.listener(|this, _, _, cx| {
                                 if !this.scanning {
                                     this.rescan(cx)
                                 }
@@ -1443,9 +1455,9 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.))
                     .items_start()
-                    .child(section("Folder pobierania"))
+                    .child(section("Download folder"))
                     .child(note(self.download_dir().display().to_string()))
-                    .child(pill("dl-dir", Some("folder"), "Zmień folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(true, cx)))),
+                    .child(pill("dl-dir", Some("folder"), "Change folder", false).on_click(cx.listener(|this, _, _, cx| this.pick_folder(true, cx)))),
             )
             .child(
                 div()
@@ -1453,15 +1465,15 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.))
                     .max_w(px(520.))
-                    .child(section("Własny serwer"))
+                    .child(section("Your server"))
                     .child(note(login_note))
                     .children(self.login.iter().map(field))
                     .child(
                         div()
                             .flex()
                             .gap(px(10.))
-                            .child(pill("connect", None, "Połącz", true).on_click(cx.listener(|this, _, _, cx| this.connect(cx))))
-                            .when(connected, |d| d.child(pill("disconnect", None, "Rozłącz", false).on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))))),
+                            .child(pill("connect", None, "Connect", true).on_click(cx.listener(|this, _, _, cx| this.connect(cx))))
+                            .when(connected, |d| d.child(pill("disconnect", None, "Disconnect", false).on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))))),
                     ),
             )
             .child(
@@ -1469,20 +1481,20 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(section("Wyłącznik czasowy"))
+                    .child(section("Sleep timer"))
                     .child(note(match sleeping {
-                        Some(m) => format!("Muzyka zatrzyma się za {m} min."),
-                        None => "Zatrzyma muzykę po wybranym czasie.".into(),
+                        Some(m) => format!("Music stops in {m} min."),
+                        None => "Stops the music after a while.".into(),
                     }))
                     .child(div().flex().gap(px(8.)).children(timers).when(sleeping.is_some(), |d| {
-                        d.child(pill("sleep-off", None, "Wyłącz", false).on_click(cx.listener(|this, _, _, cx| {
+                        d.child(pill("sleep-off", None, "Turn off", false).on_click(cx.listener(|this, _, _, cx| {
                             this.sleep_at = None;
                             cx.notify();
                         })))
                     })),
             )
             .child(
-                div().flex().flex_col().gap(px(8.)).child(section("Skróty")).children(keys.map(|(k, v)| {
+                div().flex().flex_col().gap(px(8.)).child(section("Shortcuts")).children(keys.map(|(k, v)| {
                     div()
                         .flex()
                         .text_size(px(13.5))
@@ -1509,14 +1521,14 @@ impl Shell {
                     .flex_col()
                     .gap(px(10.))
                     .child(
-                        div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section("Teraz gra")),
+                        div().h(px(34.)).pl(px(6.)).flex().flex_none().items_center().child(section("Now playing")),
                     )
-                    .when(n == 0, |d| d.child(note("Kolejka jest pusta. Włącz coś, a następne utwory zobaczysz tutaj.")))
+                    .when(n == 0, |d| d.child(note("Your queue is empty. Play something and what's next will show up here.")))
                     .children(self.queue_row(pos, cx))
                     .when(more, |d| 
                         d.child(
-                            div().mt(px(8.)).h(px(34.)).pl(px(6.)).flex().flex_none().items_center().justify_between().child(section("Następne")).child(
-                                icon_btn("clear-q", "trash", "Wyczyść następne", ink(0.75)).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))),
+                            div().mt(px(8.)).h(px(34.)).pl(px(6.)).flex().flex_none().items_center().justify_between().child(section("Next up")).child(
+                                icon_btn("clear-q", "trash", "Clear next up", ink(0.75)).on_click(cx.listener(|this, _, _, cx| this.clear_upcoming(cx))),
                             ),
                         )
                     )
@@ -1539,16 +1551,14 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(div().h(px(34.)).px(px(6.)).flex().items_center().child(section("Tekst")))
+                .child(div().h(px(34.)).px(px(6.)).flex().items_center().child(section("Lyrics")))
                 .child(self.lyrics_view(16., cx))
                 .into_any_element(),
         };
-        div()
-            .relative()
+        surface()
             .w(px(self.side_w.1))
             .flex_none()
             .h_full()
-            .child(slab(&self.glass, "right", PANEL))
             .child(
                 div()
                     .relative()
@@ -1573,15 +1583,15 @@ impl Shell {
                 .id(("q", ix))
                 .group("queue-row")
                 .w_full()
-                .h(px(52.))
-                .px(px(6.))
+                .h(px(56.))
+                .px(px(8.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .rounded(px(13.))
+                .rounded(px(CORNER))
                 .cursor_pointer()
-                .map(|d| if now { d.bg(ink(0.1)) } else { d.hover(|s| s.bg(ink(0.07))) })
-                .child(art(cover, &t.album_key(), 38., 9., false))
+                .map(|d| if now { d } else { d.hover(|s| s.bg(ink(0.07))) })
+                .child(art(cover, &t.album_key(), 42., 7., false))
                 .child(
                     div()
                         .flex_1()
@@ -1603,11 +1613,11 @@ impl Shell {
                                 .text_size(px(12.5))
                                 .text_color(ink(SOFT))
                                 .when(!now, |d| d.group_hover("queue-row", |s| s.invisible()))
-                                .child(if t.secs > 0.0 { clock(t.secs) } else { "–".into() }),
+                                .child(if t.secs > 0.0 { clock(t.secs) } else { "-".into() }),
                         )
                         .when(!now, |d| {
                             d.child(
-                                icon_btn(("unq", ix), "close", "Usuń z kolejki", ink(0.8))
+                                icon_btn(("unq", ix), "close", "Remove from queue", ink(0.8))
                                     .absolute()
                                     .right(px(-6.))
                                     .invisible()
@@ -1630,7 +1640,7 @@ impl Shell {
 
     fn lyrics_view(&self, text: f32, cx: &mut Cx) -> AnyElement {
         let Some(l) = &self.lyrics else {
-            return note("Ten utwór nie ma tekstu. Slipcurrent czyta go z pliku .lrc obok utworu albo ze znaczników.").into_any_element();
+            return note("No lyrics for this song. Slipcurrent reads them from an .lrc file next to the song, or from its tags.").into_any_element();
         };
         let pos = self.status.position;
         let now = l.lines.iter().rposition(|x| x.0.is_some_and(|t| t <= pos + 0.15));
@@ -1669,16 +1679,23 @@ impl Shell {
 
     fn wave_bar(&self, d: Drag, cx: &mut Cx) -> Stateful<Div> {
         let peaks = self.wave.clone();
-        let (p, accent) = (self.progress(), self.accent());
+        let (p, accent, big) = (self.progress(), self.accent(), d == Drag::BigSeek);
+        let group = if big { "seek-big" } else { "seek" };
         div()
-            .id(if d == Drag::Seek { "seek" } else { "seek-big" })
+            .id(group)
+            .group(group)
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .cursor_pointer()
             .child(self.measure(d))
-            .child(canvas(|_, _, _| (), move |b, _, window, _| viz::paint_wave(b, peaks.as_deref(), p, accent, window)).absolute().inset_0().size_full())
+            .child(canvas(|_, _, _| (), move |b, _, window, _| {
+                if big { viz::paint_wave(b, peaks.as_deref(), p, accent, window) } else { viz::paint_line(b, p, ink(0.95), window) }
+            }).absolute().inset_0().size_full())
+            .when(!big, |d| {
+                d.child(div().absolute().top(px(6.)).left(relative(p)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white()).invisible().group_hover(group, |s| s.visible()))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, cx| this.start_drag(d, e.position, cx)))
     }
 
@@ -1691,15 +1708,15 @@ impl Shell {
         let accent = self.accent();
         let st = &self.state;
         let dim = ink(0.85);
-        let size_px = if big { 60. } else { 40. };
+        let size_px = if big { 56. } else { 38. };
         let playing = self.status.playing;
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(if big { 14. } else { 8. }))
-            .child(icon_btn("shuffle", "shuffle", "Losowo (S)", if st.shuffle { accent } else { ink(FAINT) }).on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))))
-            .child(icon_btn("prev", "prev", "Poprzedni", dim).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
+            .child(icon_btn("shuffle", "shuffle", "Shuffle (S)", if st.shuffle { accent } else { ink(FAINT) }).on_click(cx.listener(|this, _, _, cx| this.toggle_shuffle(cx))))
+            .child(icon_btn("prev", "prev", "Previous", dim).on_click(cx.listener(|this, _, _, cx| this.previous(cx))))
             .child(
                 div()
                     .id("play")
@@ -1716,12 +1733,12 @@ impl Shell {
                     .child(icon(if playing { "pause" } else { "play" }, size_px * 0.46, black().opacity(if playing && self.status.buffering { 0.4 } else { 0.88 })))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
             )
-            .child(icon_btn("next", "next", "Następny", dim).on_click(cx.listener(|this, _, _, cx| this.skip(cx))))
+            .child(icon_btn("next", "next", "Next", dim).on_click(cx.listener(|this, _, _, cx| this.skip(cx))))
             .child(
                 icon_btn(
                     "repeat",
                     if st.repeat == Repeat::One { "repeat-one" } else { "repeat" },
-                    "Powtarzanie (R)",
+                    "Repeat (R)",
                     if st.repeat == Repeat::Off { ink(FAINT) } else { accent },
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_repeat(cx))),
@@ -1743,7 +1760,7 @@ impl Shell {
         let (sub, color) = match (p.bit_perfect, p.exclusive) {
             (true, _) => ("bit-perfect", accent),
             (_, true) => ("exclusive", ink(SOFT)),
-            _ => ("współdzielony", ink(SOFT)),
+            _ => ("shared", ink(SOFT)),
         };
         Some(
             div()
@@ -1754,7 +1771,7 @@ impl Shell {
                 .rounded(px(12.))
                 .cursor_pointer()
                 .hover(|s| s.bg(ink(0.1)))
-                .tooltip(tip("Droga dźwięku"))
+                .tooltip(tip("Signal path"))
                 .text_size(px(13.))
                 .line_height(px(17.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(label))
@@ -1769,21 +1786,22 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .child(icon_btn("mute", if v == 0.0 { "mute" } else { "volume" }, "Wycisz (M)", ink(0.8)).on_click(cx.listener(|this, _, _, cx| {
+            .child(icon_btn("mute", if v == 0.0 { "mute" } else { "volume" }, "Mute (M)", ink(0.8)).on_click(cx.listener(|this, _, _, cx| {
                 this.mute();
                 cx.notify();
             })))
             .child(
                 div()
                     .id("vol")
+                    .group("vol")
                     .relative()
                     .w(px(84.))
                     .h(px(28.))
                     .cursor_pointer()
                     .child(self.measure(Drag::Volume))
-                    .child(div().absolute().top(px(12.)).w_full().h(px(4.)).rounded_full().bg(ink(0.2)))
+                    .child(div().absolute().top(px(12.)).w_full().h(px(4.)).rounded_full().bg(ink(0.14)))
                     .child(div().absolute().top(px(12.)).w(relative(v)).h(px(4.)).rounded_full().bg(ink(0.9)))
-                    .child(div().absolute().top(px(8.)).left(relative(v)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white()))
+                    .child(div().absolute().top(px(8.)).left(relative(v)).ml(px(-6.)).size(px(12.)).rounded_full().bg(white()).invisible().group_hover("vol", |s| s.visible()))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.start_drag(Drag::Volume, e.position, cx)))
                     .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
                         let up = f32::from(e.delta.pixel_delta(px(20.)).y) > 0.0;
@@ -1818,17 +1836,17 @@ impl Shell {
                             .items_center()
                             .gap(px(13.))
                             .cursor_pointer()
-                            .tooltip(tip("Pokaż na całym oknie"))
-                            .child(art(cover, &t.album_key(), 60., 14., false).shadow_md())
+                            .tooltip(tip("Open full view"))
+                            .child(art(cover, &t.album_key(), 56., 8., false))
                             .child(two_lines(t.title.clone(), t.artist.clone(), ink(TEXT)).max_w(px(if wide { 210. } else { 120. })))
                             .on_click(cx.listener(|this, _, _, cx| this.go(View::NowPlaying, cx))),
                     )
                     .child(
-                        icon_btn("like-now", if liked { "heart-on" } else { "heart" }, "Polub (L)", if liked { accent } else { ink(0.8) })
+                        icon_btn("like-now", if liked { "heart-on" } else { "heart" }, "Like (L)", if liked { accent } else { ink(0.8) })
                             .on_click(cx.listener(move |this, _, _, cx| this.like(&t, cx))),
                     )
             }
-            None => note("Wybierz coś do słuchania").flex().items_center(),
+            None => note("Pick something to play").flex().items_center(),
         };
         let (a, b) = self.times();
         let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
@@ -1859,10 +1877,10 @@ impl Shell {
             .justify_end()
             .gap(px(4.))
             .when(wide, |d| d.children(self.quality_badge(cx)))
-            .child(self.side_btn("b-lyrics", "lyrics", "Tekst", Side::Lyrics, cx))
-            .child(self.side_btn("b-queue", "queue", "Kolejka", Side::Queue, cx))
+            .child(self.side_btn("b-lyrics", "lyrics", "Lyrics", Side::Lyrics, cx))
+            .child(self.side_btn("b-queue", "queue", "Queue", Side::Queue, cx))
             .child(self.volume(cx));
-        div().relative().h(px(92.)).flex_none().child(slab(&self.glass, "capsule", CAPSULE)).child(
+        surface().h(px(88.)).flex_none().child(
             div()
                 .relative()
                 .size_full()
@@ -1879,7 +1897,7 @@ impl Shell {
 
     fn now_playing(&mut self, width: f32, height: f32, cx: &mut Cx) -> AnyElement {
         let Some(t) = self.current.clone() else {
-            return div().flex_1().flex().items_center().justify_center().child(note("Nic teraz nie gra.")).into_any_element();
+            return div().flex_1().flex().items_center().justify_center().child(note("Nothing is playing.")).into_any_element();
         };
         let cover = self.cover(t.cover.as_deref());
         let accent = self.accent();
@@ -1901,14 +1919,13 @@ impl Shell {
             .flex()
             .flex_col()
             .justify_end()
-            .child(art(cover, &key, side, 24., true).shadow_2xl().mb(px(24.)))
+            .child(art(cover, &key, side, 14., true).shadow_xl().mb(px(24.)))
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(if long { 40. } else { 60. }))
-                    .line_height(px(if long { 50. } else { 74. }))
-                    .font_family("Segoe UI Variable Display")
-                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_size(px(if long { 36. } else { 52. }))
+                    .line_height(px(if long { 46. } else { 66. }))
+                    .font_weight(FontWeight::BOLD)
                     .text_color(white())
                     .line_clamp(2)
                     .child(t.title.clone()),
@@ -1922,14 +1939,14 @@ impl Shell {
                     .mt(px(16.))
                     .gap(px(10.))
                     .child(
-                        pill("np-like", Some(if liked { "heart-on" } else { "heart" }), if liked { "Polubione" } else { "Polub" }, true)
+                        pill("np-like", Some(if liked { "heart-on" } else { "heart" }), if liked { "Liked songs" } else { "Like" }, true)
                             .on_click(cx.listener(move |this, _, _, cx| this.like(&like, cx))),
                     )
                     .when(can_get, |d| {
-                        d.child(pill("np-get", Some("download"), "Pobierz", false).on_click(cx.listener(move |this, _, _, cx| this.download(vec![get.clone()], cx))))
+                        d.child(pill("np-get", Some("download"), "Download", false).on_click(cx.listener(move |this, _, _, cx| this.download(vec![get.clone()], cx))))
                     })
                     .when(t.is_local(), |d| {
-                        d.child(pill("np-artist", None, "Więcej od wykonawcy", false).on_click(cx.listener(move |this, _, _, cx| this.go(View::Artist(artist.clone()), cx))))
+                        d.child(pill("np-artist", None, "More from this artist", false).on_click(cx.listener(move |this, _, _, cx| this.go(View::Artist(artist.clone()), cx))))
                     })
                     .children(self.quality_badge(cx)),
             );
@@ -1942,11 +1959,11 @@ impl Shell {
                 cx.notify();
             }))
         };
-        let tabs = Self::groove().mb(px(12.)).child(tab(0, "Następne", false, cx)).child(tab(1, "Tekst", true, cx));
+        let tabs = Self::choices().mb(px(12.)).child(tab(0, "Next up", false, cx)).child(tab(1, "Lyrics", true, cx));
         let body = if self.stage_lyrics {
             div().flex_1().min_h_0().px(px(10.)).pt(px(6.)).flex().flex_col().child(self.lyrics_view(21., cx)).into_any_element()
         } else if left == 0 {
-            div().px(px(10.)).child(note("To ostatni utwór w kolejce.")).into_any_element()
+            div().px(px(10.)).child(note("This is the last song in the queue.")).into_any_element()
         } else {
             uniform_list(
                 "stage-queue",
@@ -1957,12 +1974,12 @@ impl Shell {
             .min_h_0()
             .into_any_element()
         };
-        let panel = div().relative().w(px(if width > 1250.0 { 360. } else { 300. })).flex_none().h_full().child(slab(&self.glass, "stage-side", STAGE)).child(
+        let panel = div().relative().w(px(if width > 1250.0 { 360. } else { 300. })).flex_none().h_full().rounded(px(18.)).bg(black().opacity(0.20)).child(
             div().relative().size_full().p(px(14.)).flex().flex_col().child(tabs).child(body),
         );
 
         let time = |s: String| div().w(px(44.)).flex_none().flex().child(s);
-        let bar = div().relative().h(px(104.)).flex_none().w_full().child(slab(&self.glass, "stage-bar", STAGE)).child(
+        let bar = div().relative().h(px(104.)).flex_none().w_full().rounded(px(18.)).bg(black().opacity(0.20)).child(
             div()
                 .relative()
                 .size_full()
@@ -2038,31 +2055,31 @@ impl Shell {
         };
         let mut items = vec![];
         let c = t.clone();
-        items.push(item("next", "Zagraj jako następny".into(), Box::new(move |s, _, cx| s.enqueue(vec![c.clone()], true, cx)), cx));
+        items.push(item("next", "Play next".into(), Box::new(move |s, _, cx| s.enqueue(vec![c.clone()], true, cx)), cx));
         let c = t.clone();
-        items.push(item("queue", "Dodaj do kolejki".into(), Box::new(move |s, _, cx| s.enqueue(vec![c.clone()], false, cx)), cx));
+        items.push(item("queue", "Add to queue".into(), Box::new(move |s, _, cx| s.enqueue(vec![c.clone()], false, cx)), cx));
         let c = t.clone();
         let liked = self.is_liked(&t.id);
-        items.push(item(if liked { "heart-on" } else { "heart" }, if liked { "Usuń z polubionych" } else { "Polub" }.into(), Box::new(move |s, _, cx| s.like(&c, cx)), cx));
+        items.push(item(if liked { "heart-on" } else { "heart" }, if liked { "Remove from liked" } else { "Like" }.into(), Box::new(move |s, _, cx| s.like(&c, cx)), cx));
         if t.can_download() && self.downloaded(&t).is_none() {
             let c = t.clone();
-            items.push(item("download", "Pobierz".into(), Box::new(move |s, _, cx| s.download(vec![c.clone()], cx)), cx));
+            items.push(item("download", "Download".into(), Box::new(move |s, _, cx| s.download(vec![c.clone()], cx)), cx));
         }
         let key = t.album_key();
         if self.albums.iter().any(|a| a.key == key) {
-            items.push(item("albums", "Przejdź do albumu".into(), Box::new(move |s, _, cx| s.go(View::Album(key.clone()), cx)), cx));
+            items.push(item("albums", "Go to album".into(), Box::new(move |s, _, cx| s.go(View::Album(key.clone()), cx)), cx));
             let a = t.album_artist.clone();
-            items.push(item("artists", "Przejdź do wykonawcy".into(), Box::new(move |s, _, cx| s.go(View::Artist(a.clone()), cx)), cx));
+            items.push(item("artists", "Go to artist".into(), Box::new(move |s, _, cx| s.go(View::Artist(a.clone()), cx)), cx));
         }
         if let Source::Local(p) = &t.source {
             let p = p.clone();
-            items.push(item("folder", "Pokaż w folderze".into(), Box::new(move |_, _, cx| cx.reveal_path(&p)), cx));
+            items.push(item("folder", "Show in folder".into(), Box::new(move |_, _, cx| cx.reveal_path(&p)), cx));
         }
         if let Some(ix) = m.queue_ix.filter(|i| *i != self.state.queue_pos) {
-            items.push(item("close", "Usuń z kolejki".into(), Box::new(move |s, _, cx| s.unqueue(ix, cx)), cx));
+            items.push(item("close", "Remove from queue".into(), Box::new(move |s, _, cx| s.unqueue(ix, cx)), cx));
         } else if let View::Playlist(id) = self.view {
             let c = t.id.clone();
-            items.push(item("close", "Usuń z playlisty".into(), Box::new(move |s, _, cx| s.remove_from_playlist(id, &c, cx)), cx));
+            items.push(item("close", "Remove from playlist".into(), Box::new(move |s, _, cx| s.remove_from_playlist(id, &c, cx)), cx));
         }
         items.push(div().h(px(1.)).mx(px(12.)).my(px(5.)).flex_none().bg(ink(0.13)).into_any_element());
         for p in &self.state.playlists {
@@ -2070,7 +2087,7 @@ impl Shell {
             items.push(item("plus", p.name.clone(), Box::new(move |s, _, cx| s.add_to_playlist(id, vec![c.clone()], cx)), cx));
         }
         let c = t.clone();
-        items.push(item("list", "Nowa playlista z tym utworem".into(), Box::new(move |s, w, cx| s.open_dialog(Dialog::NewPlaylist(vec![c.clone()]), w, cx)), cx));
+        items.push(item("list", "New playlist with this song".into(), Box::new(move |s, w, cx| s.open_dialog(Dialog::NewPlaylist(vec![c.clone()]), w, cx)), cx));
 
         deferred(
             anchored().position(m.at).snap_to_window_with_margin(px(14.)).child(
@@ -2095,11 +2112,11 @@ impl Shell {
 
     fn dialog_view(&self, d: Dialog, cx: &mut Cx) -> AnyElement {
         let (title, ok, ask) = match &d {
-            Dialog::NewPlaylist(_) => ("Nowa playlista".to_string(), "Utwórz", true),
-            Dialog::Rename(_) => ("Zmień nazwę".into(), "Zapisz", true),
+            Dialog::NewPlaylist(_) => ("New playlist".to_string(), "Create", true),
+            Dialog::Rename(_) => ("Rename".into(), "Save", true),
             Dialog::Delete(id) => {
                 let n = self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.name.clone()).unwrap_or_default();
-                (format!("Usunąć „{n}”?"), "Usuń", false)
+                (format!("Delete {n}?"), "Delete", false)
             }
         };
         deferred(
@@ -2121,13 +2138,13 @@ impl Shell {
                             .flex_col()
                             .gap(px(18.))
                             .child(section(title))
-                            .map(|d| if ask { d.child(field(&self.name)) } else { d.child(note("Same utwory zostaną w bibliotece.")) })
+                            .map(|d| if ask { d.child(field(&self.name)) } else { d.child(note("The songs stay in your library.")) })
                             .child(
                                 div()
                                     .flex()
                                     .justify_end()
                                     .gap(px(10.))
-                                    .child(pill("d-no", None, "Anuluj", false).on_click(cx.listener(|this, _, w, cx| {
+                                    .child(pill("d-no", None, "Cancel", false).on_click(cx.listener(|this, _, w, cx| {
                                         this.dialog = None;
                                         w.focus(&this.focus, cx);
                                         cx.notify();
@@ -2169,8 +2186,8 @@ impl Render for Shell {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .child(div().relative().size(px(42.)).flex_none().child(slab(&self.glass, "np-back", STAGE_CHIP)).child(div().relative().size_full().flex().items_center().justify_center().child(
-                            icon_btn("back", "down", "Zwiń", ink(0.9)).on_click(cx.listener(|this, _, _, cx| if this.history.is_empty() { this.go(View::Home, cx) } else { this.back(cx) })),
+                        .child(Self::chip().w(px(42.)).child(div().relative().size_full().flex().items_center().justify_center().child(
+                            icon_btn("back", "down", "Close full view", ink(0.9)).on_click(cx.listener(|this, _, _, cx| if this.history.is_empty() { this.go(View::Home, cx) } else { this.back(cx) })),
                         )))
                         .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
                         .child(self.window_buttons()),
@@ -2206,8 +2223,8 @@ impl Render for Shell {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x08090b))
-            .font_family("Segoe UI Variable Text")
+            .bg(rgb(0x08080a))
+            .font_family("Inter")
             .text_color(ink(TEXT))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {

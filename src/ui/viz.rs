@@ -57,33 +57,32 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-pub fn paint_wave(b: Bounds<Pixels>, peaks: Option<&[f32]>, progress: f32, accent: Hsla, window: &mut Window) {
+/// A thin rounded line, the calm way to show progress.
+pub fn paint_line(b: Bounds<Pixels>, progress: f32, color: Hsla, window: &mut Window) {
+    let mid = b.top() + b.size.height / 2.0;
+    let split = b.left() + b.size.width * progress.clamp(0.0, 1.0);
+    let line = |r: Pixels, c| fill(Bounds::from_corners(point(b.left(), mid - px(2.)), point(r, mid + px(2.))), c).corner_radii(px(2.));
+    window.paint_quad(line(b.right(), white().opacity(0.14)));
+    window.paint_quad(line(split.max(b.left() + px(4.)), color));
+}
+
+/// The shape of the song in soft rounded bars. Falls back to a line until it is known.
+pub fn paint_wave(b: Bounds<Pixels>, peaks: Option<&[f32]>, progress: f32, color: Hsla, window: &mut Window) {
+    let Some(p) = peaks.filter(|p| !p.is_empty()) else { return paint_line(b, progress, color, window) };
     let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     let mid = b.top() + px(h / 2.0);
-    let split = b.left() + px(w * progress.clamp(0.0, 1.0));
-    let rest = white().opacity(0.26);
-    match peaks {
-        Some(p) if !p.is_empty() => {
-            let step = 4.0;
-            let n = (w / step) as usize;
-            for i in 0..n {
-                let (a, z) = (i * p.len() / n, ((i + 1) * p.len() / n).max(i * p.len() / n + 1));
-                let v = p[a..z.min(p.len())].iter().cloned().fold(0.0, f32::max);
-                let bar = (v.powf(1.3) * h).max(2.5);
-                let x = b.left() + px(i as f32 * step);
-                let color = if x < split { accent } else { rest };
-                window.paint_quad(fill(Bounds::new(point(x, mid - px(bar / 2.0)), size(px(2.4), px(bar))), color).corner_radii(px(1.2)));
-            }
-        }
-        _ => {
-            let line = |l: Pixels, r: Pixels, c| fill(Bounds::from_corners(point(l, mid - px(2.)), point(r, mid + px(2.))), c).corner_radii(px(2.));
-            window.paint_quad(line(b.left(), b.right(), rest));
-            window.paint_quad(line(b.left(), split, accent));
-        }
+    let (step, bar) = (7.0, 3.0);
+    let n = ((w / step) as usize).max(1);
+    for i in 0..n {
+        let (a, z) = (i * p.len() / n, ((i + 1) * p.len() / n).max(i * p.len() / n + 1));
+        let part = &p[a..z.min(p.len())];
+        let v = part.iter().sum::<f32>() / part.len() as f32;
+        let tall = (v * h * 0.8).max(bar);
+        // The bar under the playhead fills gradually.
+        let done = (progress * n as f32 - i as f32).clamp(0.0, 1.0);
+        let c = white().opacity(0.16).blend(color.opacity(done));
+        window.paint_quad(fill(Bounds::new(point(b.left() + px(i as f32 * step), mid - px(tall / 2.0)), size(px(bar), px(tall))), c).corner_radii(px(bar / 2.0)));
     }
-    window.paint_quad(
-        fill(Bounds::new(point(split - px(1.5), mid - px(h / 2.0)), size(px(3.), px(h))), white()).corner_radii(px(1.5)),
-    );
 }
 
 /// The spectrum drawn as one smooth crest of water.
@@ -91,12 +90,12 @@ pub fn paint_current(b: Bounds<Pixels>, bands: &[f32], accent: Hsla, window: &mu
     if bands.len() < 3 || bands.iter().all(|b| *b < 0.01) {
         return;
     }
-    for (scale, alpha) in [(1.0, 0.09), (0.68, 0.13), (0.38, 0.18)] {
+    for (scale, alpha) in [(1.0, 0.035), (0.68, 0.045), (0.38, 0.06)] {
         let at = |i: usize| {
             let edge = (std::f32::consts::PI * i as f32 / (bands.len() - 1) as f32).sin().powf(0.5);
             point(
                 b.left() + b.size.width * (i as f32 / (bands.len() - 1) as f32),
-                b.bottom() - b.size.height * (bands[i] * edge * scale).max(0.004),
+                b.bottom() - b.size.height * (bands[i] * edge * scale),
             )
         };
         let mut p = PathBuilder::fill();

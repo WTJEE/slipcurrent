@@ -97,12 +97,31 @@ enum Msg {
     Lyrics(String, Option<Lyrics>),
     Popular(usize, Result<Vec<Track>, String>),
     Concerts(Result<Vec<RemoteAlbum>, String>),
-    Online(u64, Result<Vec<Track>, String>),
-    Archive(u64, Result<Vec<RemoteAlbum>, String>),
-    Server(u64, Result<(Vec<RemoteAlbum>, Vec<Track>), String>),
+    Online(u64, String, Result<Vec<Track>, String>),
+    Archive(u64, String, Result<Vec<RemoteAlbum>, String>),
+    Server(u64, String, Result<(Vec<RemoteAlbum>, Vec<Track>), String>),
     Remote(String, Result<Vec<Track>, String>),
     Login(ServerLogin, Result<(), String>),
     Devices(Vec<DeviceInfo>),
+}
+
+/// Answers of the online searches, kept for a few minutes so repeated searches are instant.
+struct Recent<T>(Vec<(String, Instant, T)>);
+
+impl<T: Clone> Recent<T> {
+    const KEEP: Duration = Duration::from_secs(600);
+
+    fn get(&self, q: &str) -> Option<T> {
+        self.0.iter().find(|e| e.0 == q && e.1.elapsed() < Self::KEEP).map(|e| e.2.clone())
+    }
+
+    fn put(&mut self, q: &str, v: T) {
+        self.0.retain(|e| e.0 != q && e.1.elapsed() < Self::KEEP);
+        if self.0.len() >= 40 {
+            self.0.remove(0);
+        }
+        self.0.push((q.into(), Instant::now(), v));
+    }
 }
 
 enum Fetch<T> {
@@ -175,6 +194,13 @@ pub struct Shell {
     concerts: Fetch<Vec<RemoteAlbum>>,
     online: Fetch<Vec<Track>>,
     query_id: u64,
+    /// What was last asked for on each search tab, so hidden tabs cost no requests.
+    asked: [Option<String>; 3],
+    recent_online: Recent<Vec<Track>>,
+    recent_archive: Recent<Vec<RemoteAlbum>>,
+    /// Searches up to this one went to a previous server.
+    server_since: u64,
+    recent_server: Recent<(Vec<RemoteAlbum>, Vec<Track>)>,
     query_due: Option<Instant>,
     archive: Fetch<Vec<RemoteAlbum>>,
     server: Fetch<(Vec<RemoteAlbum>, Vec<Track>)>,
@@ -217,12 +243,12 @@ impl Shell {
         let (media_tx, media_rx) = unbounded();
         let media = media_controls(window, media_tx);
 
-        let search = cx.new(|cx| TextInput::new("Czego chcesz posłuchać?", false, cx));
-        let name = cx.new(|cx| TextInput::new("Nazwa playlisty", false, cx));
+        let search = cx.new(|cx| TextInput::new("What do you want to hear?", false, cx));
+        let name = cx.new(|cx| TextInput::new("Playlist name", false, cx));
         let login = [
-            cx.new(|cx| TextInput::new("https://muzyka.example.com", false, cx)),
-            cx.new(|cx| TextInput::new("Użytkownik", false, cx)),
-            cx.new(|cx| TextInput::new("Hasło", true, cx)),
+            cx.new(|cx| TextInput::new("https://music.example.com", false, cx)),
+            cx.new(|cx| TextInput::new("Username", false, cx)),
+            cx.new(|cx| TextInput::new("Password", true, cx)),
         ];
         if let Some(s) = &state.server {
             login[0].update(cx, |i, cx| i.set_text(&s.url, cx));
@@ -230,8 +256,12 @@ impl Shell {
         }
         cx.subscribe(&search, |this: &mut Self, _, e: &InputEvent, cx| match e {
             InputEvent::Changed => {
-                this.go(View::Search, cx);
-                this.query_due = Some(Instant::now() + Duration::from_millis(450));
+                if this.view != View::Search {
+                    let old = std::mem::replace(&mut this.view, View::Search);
+                    this.history.push(old);
+                    this.menu = None;
+                }
+                this.query_due = Some(Instant::now() + Duration::from_millis(200));
                 this.refresh_list(cx);
             }
             InputEvent::Enter => {
@@ -315,6 +345,11 @@ impl Shell {
             concerts: Fetch::Loading,
             online: Fetch::Idle,
             query_id: 0,
+            asked: [None, None, None],
+            recent_online: Recent(vec![]),
+            recent_archive: Recent(vec![]),
+            server_since: 0,
+            recent_server: Recent(vec![]),
             query_due: None,
             archive: Fetch::Idle,
             server: Fetch::Idle,
@@ -363,7 +398,7 @@ impl Shell {
         self.dirty = false;
         self.saved = Instant::now();
         if let Err(e) = paths::save_json("state.json", &self.state) {
-            self.say(format!("Nie udało się zapisać ustawień: {e}"));
+            self.say(format!("Couldn't save settings: {e}"));
         }
     }
 
@@ -403,7 +438,7 @@ impl Shell {
         if self.sleep_at.is_some_and(|t| t <= Instant::now()) {
             self.sleep_at = None;
             self.engine.set_playing(false);
-            self.say("Wyłącznik czasowy zatrzymał muzykę");
+            self.say("The sleep timer stopped the music");
             changed = true;
         }
         if self.toast.as_ref().is_some_and(|t| t.1.elapsed() > Duration::from_secs(5)) {
@@ -490,7 +525,7 @@ impl Shell {
                     _ => return,
                 };
                 let Some(bad) = bad else { return };
-                self.say(format!("„{}” – {why}", bad.title));
+                self.say(format!("{}: {why}", bad.title));
                 self.failed.insert(bad.id);
                 if tok == self.current_token {
                     if self.next_index().is_some() {
@@ -577,14 +612,34 @@ impl Shell {
             }
             Msg::Popular(..) => {}
             Msg::Concerts(r) => self.concerts = r.map_or_else(Fetch::Failed, Fetch::Ready),
-            Msg::Online(q, r) if q == self.query_id => {
-                self.online = r.map_or_else(Fetch::Failed, Fetch::Ready);
-                self.refresh_list(cx);
+            Msg::Online(id, q, r) => {
+                if let Ok(v) = &r {
+                    self.recent_online.put(&q, v.clone());
+                }
+                if self.asked[0].as_ref() == Some(&q) && id <= self.query_id {
+                    self.online = r.map_or_else(Fetch::Failed, Fetch::Ready);
+                    self.refresh_list(cx);
+                }
             }
-            Msg::Online(..) => {}
-            Msg::Archive(q, r) if q == self.query_id => self.archive = r.map_or_else(Fetch::Failed, Fetch::Ready),
-            Msg::Server(q, r) if q == self.query_id => self.server = r.map_or_else(Fetch::Failed, Fetch::Ready),
-            Msg::Archive(..) | Msg::Server(..) => {}
+            Msg::Archive(id, q, r) => {
+                if let Ok(v) = &r {
+                    self.recent_archive.put(&q, v.clone());
+                }
+                if self.asked[1].as_ref() == Some(&q) && id <= self.query_id {
+                    self.archive = r.map_or_else(Fetch::Failed, Fetch::Ready);
+                }
+            }
+            Msg::Server(id, q, r) => {
+                // Answers from a server that has been changed since are dropped.
+                if id > self.server_since {
+                    if let Ok(v) = &r {
+                        self.recent_server.put(&q, v.clone());
+                    }
+                    if self.asked[2].as_ref() == Some(&q) {
+                        self.server = r.map_or_else(Fetch::Failed, Fetch::Ready);
+                    }
+                }
+            }
             Msg::Remote(id, r) => {
                 if matches!(&self.view, View::Remote(a) if a.id == id) {
                     match r {
@@ -599,9 +654,10 @@ impl Shell {
             Msg::Login(l, r) => match r {
                 Ok(()) => {
                     if let Err(e) = sources::save_password(&l) {
-                        self.say(format!("Nie udało się zapisać hasła w systemie: {e}"));
+                        self.say(format!("Couldn't save the password: {e}"));
                     }
                     self.state.server = Some(l);
+                    self.forget_server_results();
                     self.login_state = Fetch::Ready(());
                     self.dirty = true;
                 }
@@ -710,7 +766,7 @@ impl Shell {
         match self.view.clone() {
             View::Remote(a) => self.open_remote(a),
             View::Sound => self.load_devices(),
-            View::Search if matches!(self.archive, Fetch::Idle) => self.run_search(cx),
+            View::Search => self.run_search(cx),
             _ => {}
         }
         self.refresh_list(cx);
@@ -729,7 +785,7 @@ impl Shell {
         self.work(move || {
             let r = match a.from {
                 Origin::Archive => sources::archive_album(&a),
-                Origin::Server => server.ok_or_else(|| anyhow::anyhow!("Brak połączenia z serwerem")).and_then(|s| s.album(&a.id)),
+                Origin::Server => server.ok_or_else(|| anyhow::anyhow!("Can't connect to the server")).and_then(|s| s.album(&a.id)),
             };
             Msg::Remote(a.id, r.map_err(|e| e.to_string()))
         });
@@ -741,7 +797,6 @@ impl Shell {
         let ready = |f: &Fetch<Vec<Track>>| if let Fetch::Ready(t) = f { t.clone() } else { vec![] };
         let list = match &self.view {
             View::Popular => ready(&self.popular),
-            View::Search if self.tab == Tab::Online => ready(&self.online),
             View::Songs => self.lib.clone(),
             View::Liked => self.state.liked.clone(),
             View::Playlist(id) => self.state.playlists.iter().find(|p| p.id == *id).map(|p| p.tracks.clone()).unwrap_or_default(),
@@ -749,7 +804,14 @@ impl Shell {
             View::Artist(a) => pick(&|t| t.album_artist == *a || t.artist == *a),
             View::Search => {
                 let words: Vec<String> = fold(self.search.read(cx).text()).split_whitespace().map(String::from).collect();
-                if words.is_empty() { vec![] } else { pick(&|t| library::matches(t, &words)) }
+                let mut own = if words.is_empty() { vec![] } else { pick(&|t| library::matches(t, &words)) };
+                if self.tab == Tab::Online {
+                    // The user's own files need no network, so they are there at once.
+                    own.sort_by_key(|t| !words.iter().all(|w| fold(&t.title).contains(w.as_str())));
+                    own.truncate(4);
+                    own.extend(ready(&self.online));
+                }
+                own
             }
             View::Remote(_) => return,
             _ => vec![],
@@ -758,30 +820,79 @@ impl Shell {
         cx.notify();
     }
 
+    /// Asks only the source whose tab is open. Older results stay on screen until new ones arrive.
     fn run_search(&mut self, cx: &mut Context<Self>) {
         self.query_due = None;
+        let q = self.search.read(cx).text().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let slot = match self.tab {
+            Tab::Online => 0,
+            Tab::Concerts => 1,
+            Tab::Server => 2,
+            Tab::Mine => return,
+        };
+        let failed = [matches!(self.online, Fetch::Failed(_)), matches!(self.archive, Fetch::Failed(_)), matches!(self.server, Fetch::Failed(_))][slot];
+        if self.asked[slot].as_ref() == Some(&q) && !failed {
+            return;
+        }
         self.query_id += 1;
-        let (id, q) = (self.query_id, self.search.read(cx).text().trim().to_string());
-        self.archive = Fetch::Loading;
-        self.online = Fetch::Loading;
-        let query = q.clone();
-        self.work(move || {
-            let r = if query.is_empty() { sources::audius_popular("") } else { sources::audius_search(&query) };
-            Msg::Online(id, r.map_err(|e| e.to_string()))
-        });
-        let query = q.clone();
-        self.work(move || Msg::Archive(id, sources::archive_search(&query).map_err(|e| e.to_string())));
-        match self.state.server.clone() {
-            Some(s) => {
-                self.server = Fetch::Loading;
+        let id = self.query_id;
+        self.asked[slot] = Some(q.clone());
+        match self.tab {
+            Tab::Online => {
+                if let Some(v) = self.recent_online.get(&q) {
+                    self.online = Fetch::Ready(v);
+                    self.refresh_list(cx);
+                    return;
+                }
+                if !matches!(self.online, Fetch::Ready(_)) {
+                    self.online = Fetch::Loading;
+                }
                 self.work(move || {
-                    let r = if q.is_empty() { s.newest().map(|a| (a, vec![])) } else { s.search(&q) };
-                    Msg::Server(id, r.map_err(|e| e.to_string()))
+                    let r = if q.is_empty() { sources::audius_popular("") } else { sources::audius_search(&q) };
+                    Msg::Online(id, q, r.map_err(|e| e.to_string()))
                 });
             }
-            None => self.server = Fetch::Idle,
+            Tab::Concerts => {
+                if let Some(v) = self.recent_archive.get(&q) {
+                    self.archive = Fetch::Ready(v);
+                } else {
+                    if !matches!(self.archive, Fetch::Ready(_)) {
+                        self.archive = Fetch::Loading;
+                    }
+                    self.work(move || {
+                        let r = sources::archive_search(&q).map_err(|e| e.to_string());
+                        Msg::Archive(id, q, r)
+                    });
+                }
+            }
+            _ => match self.state.server.clone() {
+                None => {
+                    self.server = Fetch::Idle;
+                    self.asked[2] = None;
+                }
+                Some(s) => {
+                    if let Some(v) = self.recent_server.get(&q) {
+                        self.server = Fetch::Ready(v);
+                    } else {
+                        if !matches!(self.server, Fetch::Ready(_)) {
+                            self.server = Fetch::Loading;
+                        }
+                        self.work(move || {
+                            let r = if q.is_empty() { s.newest().map(|a| (a, vec![])) } else { s.search(&q) };
+                            Msg::Server(id, q, r.map_err(|e| e.to_string()))
+                        });
+                    }
+                }
+            },
         }
         cx.notify();
+    }
+
+    fn forget_server_results(&mut self) {
+        self.server = Fetch::Idle;
+        self.asked[2] = None;
+        self.recent_server.0.clear();
+        self.server_since = self.query_id;
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -791,7 +902,7 @@ impl Shell {
             _ => password,
         };
         if url.is_empty() || user.is_empty() || password.is_empty() {
-            self.login_state = Fetch::Failed("Uzupełnij adres, użytkownika i hasło".into());
+            self.login_state = Fetch::Failed("Fill in the address, username and password".into());
             cx.notify();
             return;
         }
@@ -811,7 +922,7 @@ impl Shell {
         }
         self.login[2].update(cx, |i, cx| i.set_text("", cx));
         self.login_state = Fetch::Idle;
-        self.server = Fetch::Idle;
+        self.forget_server_results();
         self.dirty = true;
         cx.notify();
     }
@@ -1054,7 +1165,7 @@ impl Shell {
         let n = tracks.len();
         let at = if next { self.state.queue_pos + 1 } else { self.state.queue.len() };
         self.state.queue.splice(at..at, tracks);
-        self.say(if n == 1 { "Dodano do kolejki".into() } else { format!("Dodano do kolejki: {n}") });
+        self.say(if n == 1 { "Added to queue".into() } else { format!("Added to queue: {n}") });
         self.queue_changed(cx);
     }
 
@@ -1094,9 +1205,9 @@ impl Shell {
         let dir = self.download_dir();
         let todo: Vec<Track> = tracks.into_iter().filter(|t| t.can_download() && self.downloaded(t).is_none()).collect();
         self.say(match todo.len() {
-            0 => "Nie ma tu nic nowego do pobrania".into(),
-            1 => format!("Pobieram „{}”", todo[0].title),
-            n => format!("Pobieram {}", songs(n)),
+            0 => "There's nothing new to download here".into(),
+            1 => format!("Downloading {}", todo[0].title),
+            n => format!("Downloading {}", songs(n)),
         });
         for t in todo {
             self.downloads.add(t, self.state.server.clone(), dir.clone());
@@ -1108,7 +1219,7 @@ impl Shell {
         if let Some(p) = self.state.playlists.iter_mut().find(|p| p.id == id) {
             p.tracks.extend(tracks);
             let name = p.name.clone();
-            self.say(format!("Dodano do „{name}”"));
+            self.say(format!("Added to {name}"));
             self.dirty = true;
             self.refresh_list(cx);
         }
@@ -1141,7 +1252,7 @@ impl Shell {
         let name = self.name.read(cx).text().trim().to_string();
         match self.dialog.take() {
             Some(Dialog::NewPlaylist(tracks)) => {
-                let name = if name.is_empty() { format!("Playlista {}", self.state.playlists.len() + 1) } else { name };
+                let name = if name.is_empty() { format!("Playlist {}", self.state.playlists.len() + 1) } else { name };
                 let id = self.state.playlists.iter().map(|p| p.id).max().unwrap_or(0) + 1;
                 let stay = !tracks.is_empty();
                 self.state.playlists.push(Playlist { id, name, tracks });
@@ -1339,12 +1450,7 @@ fn shuffle<T>(v: &mut [T]) {
 
 /// Polish plural of "utwór".
 pub fn songs(n: usize) -> String {
-    let w = match (n, n % 10, n % 100) {
-        (1, _, _) => "utwór",
-        (_, 2..=4, r) if !(12..=14).contains(&r) => "utwory",
-        _ => "utworów",
-    };
-    format!("{n} {w}")
+    format!("{n} {}", if n == 1 { "song" } else { "songs" })
 }
 
 fn media_controls(window: &Window, tx: Sender<MediaControlEvent>) -> Option<MediaControls> {
@@ -1370,8 +1476,17 @@ impl Focusable for Shell {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn polish_plurals() {
-        let got = [1, 2, 5, 12, 22, 112, 104].map(super::songs);
-        assert_eq!(got, ["1 utwór", "2 utwory", "5 utworów", "12 utworów", "22 utwory", "112 utworów", "104 utwory"]);
+    fn repeated_searches_come_from_memory() {
+        let mut r = super::Recent(vec![]);
+        for i in 0..50 {
+            r.put(&i.to_string(), i);
+        }
+        r.put("49", 7);
+        assert_eq!((r.get("49"), r.get("0"), r.0.len()), (Some(7), None, 40));
+    }
+
+    #[test]
+    fn plurals() {
+        assert_eq!([0, 1, 2].map(super::songs), ["0 songs", "1 song", "2 songs"]);
     }
 }

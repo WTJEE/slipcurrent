@@ -65,12 +65,12 @@ impl Palette {
         let second = best(Some(first));
         let h1 = (first as f32 + 0.5) / 24.0;
         let h2 = if bins[second] > bins[first] * 0.12 { (second as f32 + 0.5) / 24.0 } else { h1 + 0.09 };
-        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.82, 0.72) })
+        Some(Self { a: hsl(h1, 0.45, 0.27), b: hsl(h2, 0.45, 0.30), accent: hsl(h1, 0.62, 0.74) })
     }
 
     /// Colours for a track without artwork, matching the tile drawn in its place.
     pub fn from_hue(h: f32) -> Self {
-        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.82, 0.76) }
+        Self { a: hsl(h, 0.42, 0.46), b: hsl(h + 0.1, 0.5, 0.2), accent: hsl(h, 0.62, 0.76) }
     }
 }
 
@@ -83,13 +83,13 @@ pub struct Backdrop {
 impl Backdrop {
     /// Quiet and dark, for the library.
     pub fn library(art: &[Rgb]) -> Self {
-        const TOP: Rgb = [0.045, 0.047, 0.054];
-        const LOW: Rgb = [0.021, 0.022, 0.026];
+        const TOP: Rgb = [0.040, 0.042, 0.048];
+        const LOW: Rgb = [0.031, 0.032, 0.036];
         let mut px = blur(art, 60);
         let gain = 0.17 / luma(&px).max(0.17);
         shade(&mut px, |c, u, v| {
             let k = smooth(u * 0.35 + v * 0.75);
-            let light = gain * (0.34 - 0.24 * k);
+            let light = gain * (0.20 - 0.17 * k);
             std::array::from_fn(|i| TOP[i] + (LOW[i] - TOP[i]) * k + c[i] * light)
         });
         Self::from_pixels(px)
@@ -97,11 +97,11 @@ impl Backdrop {
 
     /// The artwork across the whole window, for the playback screen.
     pub fn stage(art: &[Rgb]) -> Self {
-        let mut px = blur(art, 5);
-        let gain = (0.30 / luma(&px).max(0.05)).min(1.2);
+        let mut px = blur(art, 70);
+        let gain = (0.17 / luma(&px).max(0.05)).min(1.0);
         shade(&mut px, |c, u, v| {
             // White text sits at the lower left.
-            let dark = 1.0 - 0.62 * smooth((v - 0.25) / 0.75) * (1.0 - 0.35 * u);
+            let dark = 1.0 - 0.45 * smooth((v - 0.2) / 0.8) * (1.0 - 0.35 * u);
             let grey = (c[0] + c[1] + c[2]) / 3.0;
             // Bright patches are pulled down harder than the rest.
             c.map(|x| {
@@ -238,18 +238,9 @@ pub struct Slab {
     pub frost: f32,
     /// White veil that lifts the panel off the background.
     pub tint: f32,
-    /// How much light the body of the glass absorbs.
-    pub shade: f32,
 }
 
-pub const PANEL: Slab = Slab { radius: 24.0, rim: 10.0, frost: 1.0, tint: 0.036, shade: 0.0 };
-pub const CAPSULE: Slab = Slab { radius: 30.0, rim: 12.0, frost: 1.0, tint: 0.052, shade: 0.0 };
-pub const MENU: Slab = Slab { radius: 20.0, rim: 9.0, frost: 1.0, tint: 0.088, shade: 0.0 };
-pub const CHIP: Slab = Slab { radius: 21.0, rim: 8.0, frost: 1.0, tint: 0.058, shade: 0.0 };
-/// Smoked glass over full-window artwork.
-pub const STAGE: Slab = Slab { radius: 28.0, rim: 18.0, frost: 0.9, tint: 0.025, shade: 0.56 };
-pub const STAGE_CHIP: Slab = Slab { radius: 21.0, rim: 12.0, frost: 0.8, tint: 0.03, shade: 0.40 };
-
+pub const MENU: Slab = Slab { radius: 14.0, rim: 6.0, frost: 1.0, tint: 0.085 };
 /// `rect` is x, y, w, h in device pixels; `win` the window size in device pixels.
 fn render(b: &Backdrop, rect: [i32; 4], win: [f32; 2], s: Slab, scale: f32) -> Vec<u8> {
     let [x0, y0, w, h] = rect;
@@ -296,16 +287,12 @@ fn render(b: &Backdrop, rect: [i32; 4], win: [f32; 2], s: Slab, scale: f32) -> V
                 // One bright hairline: strongest at the upper left, returning at the lower right.
                 let facing = -(nx * 0.55 + ny * 0.835);
                 let line = (1.0 - ((depth - 0.8 * scale) / (0.8 * scale)).abs()).max(0.0);
-                let power = 0.075 + 0.17 * facing.max(0.0).powi(2) + 0.09 * (-facing).max(0.0).powi(2);
+                let power = 0.035 + 0.075 * facing.max(0.0).powi(2) + 0.03 * (-facing).max(0.0).powi(2);
                 // Dispersion shows only where the edge turns, as in a real bevel.
                 let turn = (nx * ny).abs() * 0.5;
                 let hue = nx * ny.signum();
                 let tint = [1.0 + turn * hue, 1.0 - turn * 0.35, 1.0 - turn * hue];
                 let glow = t.powi(4) * 0.02;
-                let power = power * (1.0 + 1.6 * s.shade);
-                // The edge is thin and lets through more than the body.
-                let keep = 1.0 - s.shade * (1.0 - 0.75 * t * t);
-                c = c.map(|v| v * keep);
                 for k in 0..3 {
                     c[k] += glow + line * power * tint[k];
                 }
@@ -317,7 +304,6 @@ fn render(b: &Backdrop, rect: [i32; 4], win: [f32; 2], s: Slab, scale: f32) -> V
                         c[k] = clear[k] + (c[k] - clear[k]) * s.frost;
                     }
                 }
-                c = c.map(|v| v * (1.0 - s.shade));
             }
             let veil = s.tint * (1.15 - 0.3 * (y as f32 / fh));
             for v in &mut c {
@@ -413,12 +399,12 @@ pub fn slab(glass: &GlassRef, id: &'static str, s: Slab) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backdrop, H, PANEL, STAGE, W, render};
+    use super::{Backdrop, H, MENU, W, render};
 
     #[test]
     fn panels_have_cut_corners_and_stay_dark_under_white_art() {
         let art = vec![[1.0f32; 3]; W * H];
-        for (b, slab) in [(Backdrop::library(&art), PANEL), (Backdrop::stage(&art), STAGE)] {
+        for (b, slab) in [(Backdrop::library(&art), MENU), (Backdrop::stage(&art), MENU)] {
             let px = render(&b, [40, 40, 1400, 900], [1920.0, 1080.0], slab, 1.0);
             assert_eq!(px[3], 0, "corner must be cut");
             let mid = &px[(450 * 1400 + 700) * 4..][..4];

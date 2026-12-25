@@ -299,7 +299,7 @@ fn decode_loop(cmd: Receiver<Cmd>, out: Sender<Msg>, shared: Arc<Shared>, ev: Se
                 if let Err(e) = r
                     && !cancel.load(SeqCst)
                 {
-                    let _ = ev.send(Event::Notice(format!("Przerwany odczyt utworu: {e}")));
+                    let _ = ev.send(Event::Notice(format!("Playback was interrupted: {e}")));
                 }
                 match next.take() {
                     Some(n) => {
@@ -458,7 +458,7 @@ impl Renderer {
                 self.out = None;
                 self.running = false;
                 if self.retry_at.elapsed() > Duration::from_secs(5) {
-                    let _ = self.ev.send(Event::Notice(format!("Urządzenie audio: {e}")));
+                    let _ = self.ev.send(Event::Notice(format!("Audio device: {e}")));
                 }
                 self.retry_at = Instant::now();
                 std::thread::sleep(Duration::from_millis(400));
@@ -525,7 +525,7 @@ impl Renderer {
         let cfg = self.shared.out.lock().1.clone();
         let (out, why) = Output::open(cfg.device.as_deref(), rate, cfg.exclusive, cfg.upsample)?;
         if let Some(w) = why {
-            let _ = self.ev.send(Event::Notice(format!("Tryb exclusive niedostępny, gram w trybie współdzielonym. {w}")));
+            let _ = self.ev.send(Event::Notice(format!("Exclusive mode isn't available, playing in shared mode. {w}")));
         }
         let old_rate = self.chain_rate();
         if old_rate != Some(out.rate) {
@@ -684,7 +684,7 @@ impl Renderer {
         }
         let Some(out) = &self.out else { return Ok(()) };
         if self.running && !out.wait() {
-            anyhow::bail!("urządzenie przestało odpowiadać");
+            anyhow::bail!("the device stopped responding");
         }
         // Exclusive event mode always takes exactly one full buffer.
         let want = if out.exclusive { out.period_frames } else { out.writable()? };

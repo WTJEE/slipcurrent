@@ -56,7 +56,7 @@ pub fn read_track(p: &Path) -> Track {
     let mut t = Track {
         id: file_id(p),
         title: text(p.file_stem()),
-        artist: "Nieznany wykonawca".into(),
+        artist: "Unknown artist".into(),
         album: text(p.parent().and_then(|d| d.file_name())),
         album_artist: String::new(),
         no: 0,

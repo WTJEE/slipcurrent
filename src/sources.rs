@@ -58,7 +58,7 @@ pub fn archive_search(query: &str) -> Result<Vec<RemoteAlbum>> {
         net::enc("downloads desc"),
     );
     let v = net::json(&url)?;
-    let docs = v["response"]["docs"].as_array().context("Nieprawidłowa odpowiedź katalogu")?;
+    let docs = v["response"]["docs"].as_array().context("The catalogue sent an invalid response")?;
     Ok(docs
         .iter()
         .filter_map(|d| {
@@ -91,7 +91,7 @@ pub fn archive_album(a: &RemoteAlbum) -> Result<Vec<Track>> {
 }
 
 fn parse_archive(v: &Value, a: &RemoteAlbum) -> Result<Vec<Track>> {
-    let files = v["files"].as_array().context("Nie znaleziono nagrania")?;
+    let files = v["files"].as_array().context("Recording not found")?;
     let secs = |f: &Value| -> f64 {
         s(&f["length"])
             .and_then(|l| l.split(':').try_fold(0.0, |acc, p| p.parse::<f64>().ok().map(|p| acc * 60.0 + p)))
@@ -131,7 +131,7 @@ fn parse_archive(v: &Value, a: &RemoteAlbum) -> Result<Vec<Track>> {
         t.no = i as u32 + 1;
     }
     if out.is_empty() {
-        bail!("To nagranie nie ma plików FLAC");
+        bail!("This recording has no FLAC files");
     }
     Ok(out)
 }
@@ -139,8 +139,8 @@ fn parse_archive(v: &Value, a: &RemoteAlbum) -> Result<Vec<Track>> {
 const AUDIUS: &str = "https://api.audius.co/v1/tracks";
 
 pub const GENRES: [(&str, &str); 8] = [
-    ("Wszystko", ""),
-    ("Elektronika", "Electronic"),
+    ("All", ""),
+    ("Electronic", "Electronic"),
     ("Hip-hop", "Hip-Hop/Rap"),
     ("House", "House"),
     ("Techno", "Techno"),
@@ -160,7 +160,7 @@ pub fn audius_popular(genre: &str) -> Result<Vec<Track>> {
 }
 
 pub fn audius_search(q: &str) -> Result<Vec<Track>> {
-    Ok(parse_audius(&net::json(&format!("{AUDIUS}/search?app_name=Slipcurrent&limit=60&query={}", net::enc(q)))?))
+    Ok(parse_audius(&net::json(&format!("{AUDIUS}/search?app_name=Slipcurrent&limit=30&query={}", net::enc(q)))?))
 }
 
 fn parse_audius(v: &Value) -> Vec<Track> {
@@ -219,8 +219,8 @@ impl ServerLogin {
         let r = v["subsonic-response"].take();
         match r["status"].as_str() {
             Some("ok") => Ok(r),
-            Some(_) => bail!("{}", s(&r["error"]["message"]).unwrap_or_else(|| "Serwer odrzucił zapytanie".into())),
-            None => bail!("Pod tym adresem nie ma serwera Subsonic"),
+            Some(_) => bail!("{}", s(&r["error"]["message"]).unwrap_or_else(|| "The server rejected the request".into())),
+            None => bail!("There's no Subsonic server at this address"),
         }
     }
 
@@ -304,7 +304,20 @@ pub fn fetch_cover(cover: &str, server: Option<&ServerLogin>) -> Option<String> 
         None if cover.starts_with("https://") => cover.to_string(),
         None => return None,
     };
-    crate::library::store_cover(&net::bytes(&url, 24 << 20).ok()?)
+    let data = net::bytes(&url, 24 << 20).ok()?;
+    if url.starts_with("https://archive.org/") && is_waveform(&data) {
+        return None;
+    }
+    crate::library::store_cover(&data)
+}
+
+/// The Internet Archive shows a white waveform on black when a recording has no picture.
+fn is_waveform(data: &[u8]) -> bool {
+    let Ok(img) = image::load_from_memory(data) else { return false };
+    let img = img.thumbnail_exact(40, 40).to_rgb8();
+    let grey = img.pixels().all(|p| p.0.iter().max().unwrap() - p.0.iter().min().unwrap() < 14);
+    let black = |y: u32| (0..40).all(|x| img.get_pixel(x, y).0[1] < 14);
+    grey && [0, 1, 2, 37, 38, 39].into_iter().all(black)
 }
 
 const KEYRING: &str = "Slipcurrent";
@@ -328,6 +341,18 @@ pub fn forget_password(login: &ServerLogin) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_pictures_are_not_artwork() {
+        let png = |f: fn(u32, u32) -> [u8; 3]| {
+            let mut out = std::io::Cursor::new(vec![]);
+            image::RgbImage::from_fn(180, 180, |x, y| image::Rgb(f(x, y))).write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        assert!(is_waveform(&png(|x, y| if y.abs_diff(90) < x % 40 { [255; 3] } else { [0; 3] })));
+        assert!(!is_waveform(&png(|x, _| [x as u8, 60, 20])));
+        assert!(!is_waveform(&png(|_, _| [240; 3])));
+    }
 
     #[test]
     fn concert_titles_lead_with_the_venue() {

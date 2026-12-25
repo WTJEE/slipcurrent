@@ -12,9 +12,20 @@ mod ui;
 
 use gpui::*;
 
+/// Static weights cut from Inter (SIL Open Font License).
+const INTER: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+];
+
 fn main() {
     gpui_platform::application().with_assets(ui::icons::Icons).run(|cx: &mut App| {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
+        if let Err(e) = cx.text_system().add_fonts(INTER.iter().map(|f| (*f).into()).collect()) {
+            eprintln!("Inter could not be loaded, using the system font: {e}");
+        }
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -56,7 +56,7 @@ impl Decoder {
     pub fn open(input: &Input, cancel: Arc<AtomicBool>) -> Result<Self> {
         match input {
             Input::File(p) => {
-                let f = File::open(p).with_context(|| format!("Nie można otworzyć {}", p.display()))?;
+                let f = File::open(p).with_context(|| format!("Can't open {}", p.display()))?;
                 Self::from_source(Box::new(f), ext_of(p))
             }
             Input::Stream { url, ext } => Self::from_source(Box::new(net::stream(url, ext, cancel)?), ext),
@@ -69,20 +69,20 @@ impl Decoder {
         hint.with_extension(ext);
         let format = symphonia::default::get_probe()
             .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| anyhow!("Nieznany format pliku ({e})"))?;
-        let track = format.default_track(TrackType::Audio).context("Plik nie zawiera dźwięku")?;
+            .map_err(|e| anyhow!("Unknown file format ({e})"))?;
+        let track = format.default_track(TrackType::Audio).context("The file has no audio")?;
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .context("Brak parametrów kodeka")?
+            .context("Codec parameters are missing")?
             .clone();
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|e| anyhow!("Nieobsługiwany kodek ({e})"))?;
+            .map_err(|e| anyhow!("Unsupported codec ({e})"))?;
         let codec = decoder.codec_info().short_name.to_string();
         let lossless = LOSSLESS.iter().any(|l| codec.starts_with(l));
-        let rate = params.sample_rate.context("Nieznana częstotliwość próbkowania")?;
+        let rate = params.sample_rate.context("Unknown sample rate")?;
         let duration = track
             .num_frames
             .map(|n| n as f64 / rate as f64)
@@ -107,14 +107,14 @@ impl Decoder {
                 SeekTo::Timestamp { ts: Timestamp::new(ticks.round() as i64), track_id }
             }
             None => SeekTo::Time {
-                time: Time::try_from_secs_f64(secs.max(0.0)).context("Zły czas")?,
+                time: Time::try_from_secs_f64(secs.max(0.0)).context("Invalid time")?,
                 track_id: Some(track_id),
             },
         };
         let to = self
             .format
             .seek(SeekMode::Accurate, to)
-            .map_err(|e| anyhow!("Nie można przewinąć ({e})"))?;
+            .map_err(|e| anyhow!("Can't seek ({e})"))?;
         self.decoder.reset();
         // An accurate seek lands on the packet before the target; drop the frames in between.
         self.skip_until = Some(to.required_ts);
@@ -196,7 +196,7 @@ fn to_stereo(input: &[f64], ch: usize, out: &mut Vec<f64>) {
 /// Peak envelope of a whole file, for the waveform seek bar.
 pub fn waveform(path: &Path, buckets: usize) -> Result<Vec<f32>> {
     let mut d = Decoder::open(&Input::File(path.into()), Default::default())?;
-    let total = d.info.duration.context("Nieznana długość")?;
+    let total = d.info.duration.context("Unknown length")?;
     let mut peaks = vec![0f32; buckets];
     let mut buf = vec![];
     while let Some(t) = d.next(&mut buf)? {

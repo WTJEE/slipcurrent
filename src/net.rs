@@ -27,11 +27,11 @@ pub fn enc(s: &str) -> String {
 /// Request errors can carry the URL, and server URLs carry credentials: report the kind only.
 fn clean(e: ureq::Error) -> anyhow::Error {
     match e {
-        ureq::Error::StatusCode(c) => anyhow!("Serwer odpowiedział błędem {c}"),
-        ureq::Error::HostNotFound => anyhow!("Nie znaleziono serwera"),
-        ureq::Error::Timeout(_) => anyhow!("Serwer nie odpowiada"),
-        ureq::Error::Io(_) | ureq::Error::ConnectionFailed => anyhow!("Brak połączenia z serwerem"),
-        _ => anyhow!("Błąd połączenia"),
+        ureq::Error::StatusCode(c) => anyhow!("The server returned error {c}"),
+        ureq::Error::HostNotFound => anyhow!("Server not found"),
+        ureq::Error::Timeout(_) => anyhow!("The server isn't responding"),
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed => anyhow!("Can't connect to the server"),
+        _ => anyhow!("Connection error"),
     }
 }
 
@@ -41,7 +41,7 @@ pub fn json(url: &str) -> Result<serde_json::Value> {
         .with_config()
         .limit(32 << 20)
         .read_json()
-        .map_err(|_| anyhow!("Nieprawidłowa odpowiedź serwera"))
+        .map_err(|_| anyhow!("The server sent an invalid response"))
 }
 
 pub fn bytes(url: &str, limit: u64) -> Result<Vec<u8>> {
@@ -62,35 +62,35 @@ pub fn download(
     let total = r.body().content_length();
     let part = dest.with_extension("part");
     let result = (|| {
-        let mut out = File::create(&part).context("Nie można zapisać pliku")?;
+        let mut out = File::create(&part).context("Can't save the file")?;
         let mut body = r.body_mut().as_reader();
         let mut hash = md5::Context::new();
         let mut buf = vec![0; 128 << 10];
         let mut done = 0;
         loop {
             if cancel.load(Relaxed) {
-                bail!("Anulowano");
+                bail!("Cancelled");
             }
-            let n = body.read(&mut buf).context("Połączenie przerwane")?;
+            let n = body.read(&mut buf).context("The connection was lost")?;
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n]).context("Nie można zapisać pliku (brak miejsca?)")?;
+            out.write_all(&buf[..n]).context("Can't save the file (disk full?)")?;
             hash.consume(&buf[..n]);
             done += n as u64;
             progress(done, total);
         }
         if total.is_some_and(|t| t != done) {
-            bail!("Plik niekompletny");
+            bail!("The file is incomplete");
         }
         if let Some(want) = md5
             && !want.eq_ignore_ascii_case(&format!("{:x}", hash.finalize()))
         {
-            bail!("Suma kontrolna się nie zgadza");
+            bail!("The checksum doesn't match");
         }
         out.sync_all()?;
         drop(out);
-        std::fs::rename(&part, dest).context("Nie można zapisać pliku")
+        std::fs::rename(&part, dest).context("Can't save the file")
     })();
     if result.is_err() {
         std::fs::remove_file(&part).ok();
@@ -102,7 +102,7 @@ pub fn download(
 fn reject_error_document(r: &ureq::http::Response<ureq::Body>) -> Result<()> {
     match r.body().mime_type() {
         Some(m) if m.contains("json") || m.contains("xml") || m.contains("html") => {
-            bail!("Serwer nie zwrócił pliku audio")
+            bail!("The server didn't return an audio file")
         }
         _ => Ok(()),
     }
@@ -153,7 +153,7 @@ pub fn stream(url: &str, ext: &str, cancel: Arc<AtomicBool>) -> Result<StreamRea
     let len = r.body().content_length();
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let part = dest.with_extension(format!("{}-{}.part", std::process::id(), N.fetch_add(1, Relaxed)));
-    let mut out = File::create(&part).context("Nie można zapisać bufora")?;
+    let mut out = File::create(&part).context("Can't write the cache")?;
     let file = File::open(&part)?;
     let shared = Arc::new(Shared { state: Default::default(), changed: Condvar::new(), cancel });
     let s = shared.clone();
@@ -204,7 +204,7 @@ impl Read for StreamReader {
                     break st.written - self.pos;
                 }
                 if st.failed {
-                    return Err(io::Error::other("połączenie przerwane"));
+                    return Err(io::Error::other("the connection was lost"));
                 }
                 if st.done {
                     return Ok(0);
@@ -224,7 +224,7 @@ impl Seek for StreamReader {
         let target = match to {
             SeekFrom::Start(p) => p as i64,
             SeekFrom::Current(d) => self.pos as i64 + d,
-            SeekFrom::End(d) => self.len.ok_or_else(|| io::Error::other("nieznana długość"))? as i64 + d,
+            SeekFrom::End(d) => self.len.ok_or_else(|| io::Error::other("unknown length"))? as i64 + d,
         };
         if target < 0 {
             return Err(io::ErrorKind::InvalidInput.into());
