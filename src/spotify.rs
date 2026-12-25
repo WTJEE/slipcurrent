@@ -1,11 +1,11 @@
 //! Spotify through its official Web API. Sign-in is Authorization Code with PKCE,
-//! so only a Client ID is needed. Slipcurrent never receives Spotify audio: songs
-//! play in the user's own Spotify app and are only controlled from here.
+//! so only a Client ID is needed. Songs are played by Spotify's own background
+//! player (see `soloist`); here they are only chosen.
 //! Nothing Spotify returns is written to the saved state.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::Receiver;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,11 +27,11 @@ const KEYRING: &str = "Slipcurrent Spotify";
 pub const COVER: &str = "spotify-cover:";
 
 /// Set while compiling to try the app against a local stand-in for Spotify.
-const MOCK: Option<&str> = option_env!("SLIPCURRENT_SPOTIFY_MOCK");
+pub const MOCK: Option<&str> = option_env!("SLIPCURRENT_SPOTIFY_MOCK");
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fault {
-    /// No Spotify app is running that could play.
+    /// The background player isn't in the account's list of devices.
     NoDevice,
     /// The sign-in has expired or was withdrawn.
     SignedOut,
@@ -42,7 +42,7 @@ pub enum Fault {
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
-            Fault::NoDevice => "Open the Spotify app on this computer, then try again",
+            Fault::NoDevice => "Spotify doesn't see Slipcurrent's player yet. Try again in a moment.",
             Fault::SignedOut => "Your Spotify sign-in has expired. Connect again.",
             Fault::Cancelled => "Cancelled",
             Fault::Other(s) => s,
@@ -101,25 +101,14 @@ pub struct Page {
     pub next: Option<u32>,
 }
 
+/// What to start: `uris`, or `context` at the song `at`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Playback {
-    pub song: Option<Song>,
-    pub playing: bool,
+pub struct Play {
+    pub context: Option<String>,
+    pub uris: Vec<String>,
+    pub at: Option<String>,
+    /// Where in the first song to begin, in seconds.
     pub position: f64,
-    pub device: String,
-    pub can_next: bool,
-    pub can_prev: bool,
-}
-
-pub enum Cmd {
-    /// Start `uris`, or `context` at the song `at`.
-    Play { context: Option<String>, uris: Vec<String>, at: Option<String> },
-    Resume,
-    Pause,
-    Next,
-    Previous,
-    /// Whether playback should be followed at all.
-    Watch(bool),
 }
 
 pub enum Event {
@@ -130,8 +119,12 @@ pub enum Event {
     Songs(String, u32, Res<Page>),
     Found(String, Res<Vec<Song>>),
     Liked(String, Res<bool>),
-    Player(Option<Playback>),
+    /// Details of a song the player only named.
+    Details(Song),
+    /// Starting a song didn't work.
     Failed(Fault),
+    /// From the player with this number.
+    Player(u32, crate::soloist::Event),
 }
 
 struct Token {
@@ -148,6 +141,8 @@ pub struct Client {
     token: Mutex<Token>,
     /// No requests before this moment: Spotify asked for a break.
     blocked: Mutex<Option<Instant>>,
+    /// Spotify's ID for our player, looked up once.
+    device: Mutex<Option<String>>,
     keep: bool,
 }
 
@@ -262,6 +257,7 @@ fn sign_in_at((accounts, api): (String, String), id: &str, cancel: &AtomicBool, 
         agent: agent(),
         token: Mutex::new(Token { access: String::new(), until: Instant::now(), refresh: String::new() }),
         blocked: Mutex::new(None),
+        device: Mutex::new(None),
         keep,
     };
     c.fetch_token(&mut c.token.lock(), &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect), ("client_id", id), ("code_verifier", &verifier)])?;
@@ -280,6 +276,7 @@ impl Client {
             agent: agent(),
             token: Mutex::new(Token { access: String::new(), until: Instant::now(), refresh }),
             blocked: Mutex::new(None),
+        device: Mutex::new(None),
             keep: true,
         })
     }
@@ -409,6 +406,10 @@ impl Client {
         Ok(v["tracks"]["items"].as_array().into_iter().flatten().filter_map(song).collect())
     }
 
+    pub fn song(&self, id: &str) -> Res<Song> {
+        song(&self.call("GET", &format!("/tracks/{}", enc(id)), None)?).ok_or(Fault::Other("Spotify doesn't know this song".into()))
+    }
+
     pub fn is_liked(&self, uri: &str) -> Res<bool> {
         Ok(self.call("GET", &format!("/me/library/contains?uris={}", enc(uri)), None)?[0].as_bool() == Some(true))
     }
@@ -418,97 +419,48 @@ impl Client {
         Ok(on)
     }
 
-    fn player(&self) -> Res<Option<Playback>> {
-        let v = self.call("GET", "/me/player", None)?;
-        if v.is_null() {
-            return Ok(None);
+    fn device(&self, name: &str) -> Res<Option<String>> {
+        let mut known = self.device.lock();
+        if known.is_none() {
+            *known = pick_device(&self.call("GET", "/me/player/devices", None)?["devices"], name);
         }
-        let no = |k: &str| v["actions"]["disallows"][k].as_bool() == Some(true);
-        Ok(Some(Playback {
-            song: song(&v["item"]),
-            playing: v["is_playing"].as_bool() == Some(true),
-            position: v["progress_ms"].as_f64().unwrap_or(0.0) / 1000.0,
-            device: text(&v["device"]["name"]).unwrap_or_default(),
-            can_next: !no("skipping_next"),
-            can_prev: !no("skipping_prev"),
-        }))
+        Ok(known.clone())
     }
 
-    /// Where to play: this computer if its Spotify app is running, else what is active already.
-    fn device(&self) -> Res<Option<String>> {
-        let v = self.call("GET", "/me/player/devices", None)?;
-        let here = std::env::var("COMPUTERNAME").unwrap_or_default();
-        Ok(pick_device(&v["devices"], &here))
-    }
-
-    fn start(&self, body: Option<&Value>, open: &dyn Fn()) -> Res<()> {
-        let mut device = self.device()?;
-        if device.is_none() {
-            open();
-            for _ in 0..10 {
-                std::thread::sleep(Duration::from_millis(1500));
-                device = self.device()?;
-                if device.is_some() {
-                    break;
-                }
+    /// Starts music on the player called `name`, which may only just have come online.
+    pub fn play(&self, p: &Play, name: &str) -> Res<()> {
+        let mut body = match &p.context {
+            Some(c) => json!({ "context_uri": c }),
+            None => json!({ "uris": p.uris }),
+        };
+        if let Some(at) = &p.at {
+            body["offset"] = json!({ "uri": at });
+        }
+        if p.position > 0.0 {
+            body["position_ms"] = json!((p.position * 1000.0) as u64);
+        }
+        for wait in [0, 400, 800, 1500, 2500] {
+            std::thread::sleep(Duration::from_millis(wait));
+            let Some(d) = self.device(name)? else { continue };
+            match self.call("PUT", &format!("/me/player/play?device_id={}", enc(&d)), Some(&body)) {
+                Err(Fault::NoDevice) => *self.device.lock() = None,
+                r => return r.map(|_| ()),
             }
         }
-        let Some(d) = device else { return Err(Fault::NoDevice) };
-        self.call("PUT", &format!("/me/player/play?device_id={}", enc(&d)), body).map(|_| ())
-    }
-
-    fn run(&self, c: Cmd, open: &dyn Fn()) -> Res<()> {
-        match c {
-            Cmd::Play { context, uris, at } => {
-                let mut b = match context {
-                    Some(c) => json!({ "context_uri": c }),
-                    None => json!({ "uris": uris }),
-                };
-                if let Some(at) = at {
-                    b["offset"] = json!({ "uri": at });
-                }
-                self.start(Some(&b), open)
-            }
-            Cmd::Resume => self.start(None, open),
-            Cmd::Pause => self.call("PUT", "/me/player/pause", None).map(|_| ()),
-            Cmd::Next => self.call("POST", "/me/player/next", None).map(|_| ()),
-            Cmd::Previous => self.call("POST", "/me/player/previous", None).map(|_| ()),
-            Cmd::Watch(_) => Ok(()),
-        }
+        Err(Fault::NoDevice)
     }
 }
 
-/// Carries out commands in order and follows playback while it is being watched.
-pub fn control(c: &Client, cmds: &Receiver<Cmd>, tell: impl Fn(Event)) {
-    let (mut watch, mut playing) = (false, false);
-    loop {
-        let every = Duration::from_secs(if playing { 5 } else { 15 });
-        let next = if watch { cmds.recv_timeout(every) } else { cmds.recv().map_err(|_| RecvTimeoutError::Disconnected) };
-        match next {
-            Ok(Cmd::Watch(on)) => watch = on,
-            Ok(cmd) => {
-                let r = c.run(cmd, &|| tell(Event::Open("spotify:".into())));
-                if let Err(e) = r {
-                    tell(Event::Failed(e));
-                }
-                // Spotify needs a moment before its state shows the change.
-                std::thread::sleep(Duration::from_millis(400));
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+/// Starts what was asked for last. Clicks that were overtaken by another one are skipped.
+pub fn starter(c: &Client, name: &str, asked: &Receiver<Play>, tell: impl Fn(Event)) {
+    while let Ok(mut p) = asked.recv() {
+        while let Ok(newer) = asked.try_recv() {
+            p = newer;
         }
-        if watch && cmds.is_empty() {
-            match c.player() {
-                Ok(p) => {
-                    playing = p.as_ref().is_some_and(|p| p.playing);
-                    tell(Event::Player(p));
-                }
-                Err(Fault::SignedOut) => {
-                    tell(Event::Failed(Fault::SignedOut));
-                    return;
-                }
-                Err(_) => playing = false,
-            }
+        if let Err(e) = c.play(&p, name)
+            && asked.is_empty()
+        {
+            tell(Event::Failed(e));
         }
     }
 }
@@ -564,12 +516,9 @@ fn list(v: &Value) -> Option<List> {
     })
 }
 
-fn pick_device(v: &Value, here: &str) -> Option<String> {
-    let usable: Vec<_> = v.as_array()?.iter().filter(|d| d["is_restricted"].as_bool() != Some(true) && d["id"].is_string()).collect();
-    let computer = |d: &&&Value| d["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("computer"));
-    let named = |d: &&&Value| d["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(here));
-    let best = usable.iter().find(|d| computer(d) && named(d)).or_else(|| usable.iter().find(|d| d["is_active"].as_bool() == Some(true)))?;
-    text(&best["id"])
+fn pick_device(v: &Value, name: &str) -> Option<String> {
+    let ours = v.as_array()?.iter().find(|d| d["name"].as_str() == Some(name) && d["is_restricted"].as_bool() != Some(true))?;
+    text(&ours["id"])
 }
 
 #[cfg(test)]
@@ -618,6 +567,7 @@ mod tests {
             agent: agent(),
             token: Mutex::new(Token { access: "one".into(), until, refresh: "old".into() }),
             blocked: Mutex::new(None),
+        device: Mutex::new(None),
             keep: false,
         }
     }
@@ -711,13 +661,27 @@ mod tests {
     }
 
     #[test]
-    fn plays_on_this_computer_first() {
+    fn plays_only_on_our_own_player() {
         let v = json!([
             {"id":"p","type":"Smartphone","name":"Phone","is_active":true},
-            {"id":"c","type":"Computer","name":"desk"},
-            {"id":"r","type":"Computer","name":"DESK","is_restricted":true}]);
-        assert_eq!(pick_device(&v, "DESK").as_deref(), Some("c"));
-        assert_eq!(pick_device(&v, "OTHER").as_deref(), Some("p"));
-        assert_eq!(pick_device(&json!([]), "DESK"), None);
+            {"id":"c","type":"Computer","name":"Slipcurrent (DESK)"}]);
+        assert_eq!(pick_device(&v, "Slipcurrent (DESK)").as_deref(), Some("c"));
+        assert_eq!(pick_device(&v, "Slipcurrent (OTHER)"), None);
+        assert_eq!(pick_device(&json!([]), "x"), None);
+    }
+
+    #[test]
+    fn a_player_that_came_back_is_looked_up_again() {
+        let list = |id| if id == 1 { r#"{"devices":[{"id":"one","name":"S"}]}"# } else { r#"{"devices":[{"id":"two","name":"S"}]}"# };
+        let (url, h) = server(vec![("200 OK", "", list(1)), ("404 Not Found", "", "{}"), ("200 OK", "", list(2)), ("200 OK", "", "{}"), ("200 OK", "", "{}")]);
+        let c = client(&url, true);
+        let p = Play { context: Some("spotify:playlist:1".into()), uris: vec![], at: Some("spotify:track:9".into()), position: 0.0 };
+        assert_eq!(c.play(&p, "S"), Ok(()));
+        // Known by now, so the second start needs a single request.
+        assert_eq!(c.play(&p, "S"), Ok(()));
+        let asked = h.join().unwrap();
+        assert!(asked[1].starts_with("PUT /me/player/play?device_id=one ") && asked[4].starts_with("PUT /me/player/play?device_id=two "));
+        let body: Value = serde_json::from_str(&asked[3][asked[3].find('{').unwrap()..]).unwrap();
+        assert_eq!(body, json!({ "context_uri": "spotify:playlist:1", "offset": { "uri": "spotify:track:9" } }));
     }
 }

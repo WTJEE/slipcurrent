@@ -7,22 +7,26 @@ A native music player for Windows, written in Rust with [GPUI](https://www.gpui.
 
 ## Where the music comes from
 
-- **Audius**: popular songs and search on an open platform for independent artists. Streams are 320 kbps MP3. You can download a song only if its artist allows it.
 - **Internet Archive**: live concerts in FLAC, to stream or download.
 - **Your files**: choose a folder in Settings, or drop one on the window.
 - **Your server**: Navidrome, Gonic and other Subsonic-compatible servers.
+- **Audius**: popular songs and search on an open platform for independent artists. Streams are 320 kbps MP3. You can download a song only if its artist allows it.
+- **Spotify**: your playlists, liked songs and search. Songs play inside Slipcurrent through [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own background player, so the Spotify app stays closed. Nothing is downloaded for offline use.
 
-- **Spotify**, in its own section: your playlists, liked songs and search, through the official Web API. Songs play in your Spotify app, which Slipcurrent controls, so they don't go through the lossless output described below. Nothing is downloaded.
+Audius only has MP3, so it's hidden until you turn it on in Settings.
 
 ### Connecting Spotify
 
-Spotify gives each app access for only a few people, so everyone brings their own Client ID. You need Spotify Premium.
+You need Spotify Premium. Spotify gives each app access for only a few people, so everyone brings their own Client ID.
 
-1. Create an app in the [Spotify dashboard](https://developer.spotify.com/dashboard) and choose **Web API**.
-2. Add the redirect URI `http://127.0.0.1:8898/callback`.
-3. Open **Spotify** in Slipcurrent, paste the **Client ID** and sign in. The Client Secret is never needed.
+1. Create an app in the [Spotify dashboard](https://developer.spotify.com/dashboard), choose **Web API** and add the redirect URI `http://127.0.0.1:8898/callback`.
+2. Open **Spotify** in Slipcurrent, paste the **Client ID** and sign in. The Client Secret is never needed.
+3. Get your [Soloist key](https://developer.spotify.com/dashboard/soloist) and paste it on the same page. Slipcurrent then downloads Soloist (about 10 MB) straight from Spotify.
+4. Once only: open any Spotify app on the same network and pick **Slipcurrent** from its list of devices.
 
-Your sign-in is kept in Windows Credential Manager. **Disconnect** removes it.
+Soloist sends sound to your sound card itself, with exclusive mode if you have it on. The equalizer and other effects apply only to music from other sources. The player bar shows the quality Spotify reports; lossless has to be included in your plan.
+
+**Disconnect** removes the sign-in, the key and Soloist from your computer.
 
 ## Sound
 

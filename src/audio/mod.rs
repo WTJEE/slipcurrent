@@ -88,6 +88,8 @@ struct Shared {
     playing: AtomicBool,
     /// Another player needs the device now.
     release: AtomicBool,
+    /// Another player had the device until just now.
+    handover: AtomicBool,
     dsp: Mutex<(u64, DspSettings)>,
     out: Mutex<(u64, OutputSettings)>,
     status: Mutex<Status>,
@@ -114,6 +116,7 @@ impl Engine {
             generation: AtomicU64::new(0),
             playing: AtomicBool::new(false),
             release: AtomicBool::new(false),
+            handover: AtomicBool::new(false),
             dsp: Mutex::new((0, dsp)),
             out: Mutex::new((0, out)),
             status: Default::default(),
@@ -178,6 +181,7 @@ impl Engine {
     pub fn yield_device(&self) {
         self.set_playing(false);
         self.shared.release.store(true, SeqCst);
+        self.shared.handover.store(true, SeqCst);
     }
 
     pub fn set_dsp(&self, s: DspSettings) {
@@ -532,7 +536,19 @@ impl Renderer {
         self.halt();
         self.out = None;
         let cfg = self.shared.out.lock().1.clone();
-        let (out, why) = Output::open(cfg.device.as_deref(), rate, cfg.exclusive, cfg.upsample)?;
+        let open = || Output::open(cfg.device.as_deref(), rate, cfg.exclusive, cfg.upsample);
+        let (mut out, mut why) = open()?;
+        if self.shared.handover.swap(false, SeqCst) {
+            // Spotify's player needs a moment to let go of an exclusive device.
+            for _ in 0..8 {
+                if why.is_none() {
+                    break;
+                }
+                drop(out);
+                std::thread::sleep(Duration::from_millis(200));
+                (out, why) = open()?;
+            }
+        }
         if let Some(w) = why {
             let _ = self.ev.send(Event::Notice(format!("Exclusive mode isn't available, playing in shared mode. {w}")));
         }

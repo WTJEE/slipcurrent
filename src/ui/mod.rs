@@ -262,6 +262,13 @@ impl Shell {
         ];
         let client_id = cx.new(|cx| TextInput::new("Client ID", false, cx));
         client_id.update(cx, |i, cx| i.set_text(&state.spotify_id, cx));
+        let player_key = cx.new(|cx| TextInput::new("Soloist API key", true, cx));
+        cx.subscribe(&player_key, |this: &mut Self, _, e: &InputEvent, cx| {
+            if let InputEvent::Enter = e {
+                this.sp_set_key(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&client_id, |this: &mut Self, _, e: &InputEvent, cx| {
             if let InputEvent::Enter = e {
                 this.sp_connect(cx);
@@ -309,6 +316,11 @@ impl Shell {
 
         let glass: GlassRef = Rc::new(RefCell::new(Glass::new(Scene::new(None, ""))));
 
+        if !state.show_mp3 {
+            let playing = state.queue.get(state.queue_pos).map(|t| t.id.clone());
+            state.queue.retain(|t| !t.mp3_only());
+            state.queue_pos = state.queue.iter().position(|t| Some(&t.id) == playing.as_ref()).unwrap_or(0);
+        }
         let current = state.queue.get(state.queue_pos).cloned();
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -354,8 +366,8 @@ impl Shell {
             name,
             login,
             login_state: Fetch::Idle,
-            sp: views::Sp::new(client_id),
-            tab: Tab::Online,
+            sp: views::Sp::new(client_id, player_key),
+            tab: Tab::Concerts,
             shelf: Shelf::Playlists,
             page_w: 600.0,
             side_w: (270.0, 300.0),
@@ -385,7 +397,10 @@ impl Shell {
         this.sp_restore();
         this.rescan(cx);
         this.load_devices();
-        this.load_popular(0);
+        if this.state.show_mp3 {
+            this.load_popular(0);
+        }
+        this.tab = this.first_tab();
         this.work(|| Msg::Concerts(sources::archive_search("").map_err(|e| e.to_string())));
         this.track_visuals();
         window.focus(&this.focus, cx);
@@ -458,6 +473,9 @@ impl Shell {
         if self.sleep_at.is_some_and(|t| t <= Instant::now()) {
             self.sleep_at = None;
             self.engine.set_playing(false);
+            if self.sp_playing() {
+                self.sp_toggle(cx);
+            }
             self.say("The sleep timer stopped the music");
             changed = true;
         }
@@ -576,6 +594,9 @@ impl Shell {
     }
 
     fn update_media(&mut self) {
+        if self.sp.front {
+            return self.sp_media();
+        }
         let cover = self
             .current
             .as_ref()
@@ -794,6 +815,25 @@ impl Shell {
             _ => {}
         }
         self.refresh_list(cx);
+    }
+
+    fn first_tab(&self) -> Tab {
+        match () {
+            _ if self.sp.connected() => Tab::Spotify,
+            _ if self.state.show_mp3 => Tab::Online,
+            _ => Tab::Concerts,
+        }
+    }
+
+    fn set_show_mp3(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.show_mp3 = on;
+        self.dirty = true;
+        if on {
+            self.load_popular(self.genre);
+        } else if self.tab == Tab::Online {
+            self.tab = self.first_tab();
+        }
+        cx.notify();
     }
 
     fn load_popular(&mut self, genre: usize) {
@@ -1119,7 +1159,14 @@ impl Shell {
     }
 
     fn duration(&self) -> f64 {
+        if self.sp.front {
+            return self.sp.duration();
+        }
         self.status.source.duration.filter(|d| *d > 0.0 && !self.restored).or(self.current.as_ref().map(|t| t.secs)).unwrap_or(0.0)
+    }
+
+    fn at(&self) -> f64 {
+        if self.sp.front { self.sp.position() } else { self.status.position }
     }
 
     fn at_end(&self) -> bool {
@@ -1127,7 +1174,10 @@ impl Shell {
     }
 
     fn seek(&mut self, secs: f64) {
-        if self.restored || self.current.is_none() || self.sp.front {
+        if self.sp.front {
+            return self.sp_seek(secs);
+        }
+        if self.restored || self.current.is_none() {
             return;
         }
         let end = self.duration();
@@ -1140,6 +1190,7 @@ impl Shell {
         let v = if v > 0.97 { 1.0 } else { v };
         self.state.dsp.volume = v.clamp(0.0, 1.0);
         self.push_dsp();
+        self.sp_volume();
     }
 
     fn mute(&mut self) {
@@ -1160,6 +1211,7 @@ impl Shell {
     fn push_output(&mut self) {
         self.engine.set_output(self.state.output.clone());
         self.dirty = true;
+        self.sp_restart();
     }
 
     fn load_devices(&self) {
@@ -1406,7 +1458,7 @@ impl Shell {
     }
 
     fn start_drag(&mut self, d: Drag, at: Point<Pixels>, cx: &mut Context<Self>) {
-        if matches!(d, Drag::Seek | Drag::BigSeek) && (self.restored || self.current.is_none()) {
+        if matches!(d, Drag::Seek | Drag::BigSeek) && if self.sp.front { !self.sp.can_seek() } else { self.restored || self.current.is_none() } {
             return;
         }
         self.drag = Some(d);
@@ -1425,7 +1477,11 @@ impl Shell {
             return self.drag_value;
         }
         let d = self.duration();
-        if d > 0.0 && !self.restored { (self.status.position / d) as f32 } else { 0.0 }
+        match d > 0.0 {
+            true if self.sp.front => (self.sp.position() / d) as f32,
+            true if !self.restored => (self.status.position / d) as f32,
+            _ => 0.0,
+        }
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1454,15 +1510,15 @@ impl Shell {
         let typing = std::iter::once(&self.search)
             .chain([&self.name])
             .chain(&self.login)
-            .chain([&self.sp.field])
+            .chain([&self.sp.field, &self.sp.key])
             .any(|i| i.read(cx).focus.is_focused(window));
         if typing {
             return;
         }
         match key {
             "space" => self.toggle(cx),
-            "right" => self.seek(self.status.position + 5.0),
-            "left" => self.seek(self.status.position - 5.0),
+            "right" => self.seek(self.at() + 5.0),
+            "left" => self.seek(self.at() - 5.0),
             "up" => self.set_volume(self.state.dsp.volume + 0.05),
             "down" => self.set_volume(self.state.dsp.volume - 0.05),
             "m" => self.mute(),

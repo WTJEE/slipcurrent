@@ -275,7 +275,7 @@ impl Shell {
     // ---- sidebar ---------------------------------------------------------
 
     fn nav_item(&self, id: usize, name: &str, label: &'static str, to: View, cx: &mut Cx) -> Stateful<Div> {
-        let on = self.view == to;
+        let on = self.view == to || to == View::Spotify && matches!(self.view, View::SpotifyList(_));
         div()
             .id(("nav", id))
             .h(px(40.))
@@ -835,7 +835,8 @@ impl Shell {
             _ => "Good evening",
         }));
 
-        let recent: Vec<Track> = self.state.recent.iter().take(if self.page_w > 760.0 { 8 } else { 4 }).cloned().collect();
+        let mp3 = self.state.show_mp3;
+        let recent: Vec<Track> = self.state.recent.iter().filter(|t| mp3 || !t.mp3_only()).take(if self.page_w > 760.0 { 8 } else { 4 }).cloned().collect();
         if recent.len() > 1 {
             let cols = if self.page_w > 760.0 { 4.0 } else { 2.0 };
             let w = ((self.page_w - 10.0 * (cols - 1.0)) / cols).floor();
@@ -862,7 +863,8 @@ impl Shell {
                         .child(art(cover, &t.album_key(), 56., CORNER, false))
                         .child(two_lines(t.title.clone(), t.artist.clone(), color))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let r: Vec<Track> = this.state.recent.clone();
+                            let mp3 = this.state.show_mp3;
+                            let r: Vec<Track> = this.state.recent.iter().filter(|t| mp3 || !t.mp3_only()).cloned().collect();
                             this.play_list(r, i, cx)
                         }))
                 })
@@ -870,18 +872,20 @@ impl Shell {
             page = page.child(div().flex().flex_none().flex_wrap().gap(px(10.)).children(tiles));
         }
 
-        let (head, all) = Self::shelf_head("Popular this week", "all-pop");
-        let cards = self.popular_cards(cx);
-        page = page.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(px(14.))
-                .child(head.child(all.on_click(cx.listener(|this, _, _, cx| this.go(View::Popular, cx)))))
-                .child(self.genres(cx))
-                .child(cards),
-        );
+        if mp3 {
+            let (head, all) = Self::shelf_head("Popular this week", "all-pop");
+            let cards = self.popular_cards(cx);
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(14.))
+                    .child(head.child(all.on_click(cx.listener(|this, _, _, cx| this.go(View::Popular, cx)))))
+                    .child(self.genres(cx))
+                    .child(cards),
+            );
+        }
 
         if !self.albums.is_empty() {
             let mut new: Vec<usize> = (0..self.albums.len()).collect();
@@ -924,9 +928,12 @@ impl Shell {
 
     fn search_page(&mut self, cx: &mut Cx) -> AnyElement {
         let empty = self.search.read(cx).text().trim().is_empty();
-        let mut tabs = vec![("Songs", Tab::Online), ("Concerts", Tab::Concerts), ("Local files", Tab::Mine), ("My server", Tab::Server)];
+        let mut tabs = vec![("Concerts", Tab::Concerts), ("Local files", Tab::Mine), ("My server", Tab::Server)];
+        if self.state.show_mp3 {
+            tabs.insert(0, ("Audius", Tab::Online));
+        }
         if self.sp.connected() {
-            tabs.push(("Spotify", Tab::Spotify));
+            tabs.insert(0, ("Spotify", Tab::Spotify));
         }
         let head = div().flex().flex_none().child(Self::choices().children(tabs.into_iter().enumerate().map(|(i, (label, tab))| {
             Self::segment(("tab", i), label, self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
@@ -1225,6 +1232,7 @@ impl Shell {
                             }),
                     )
             }
+            _ if self.sp.front => note("Spotify's player sends this song to your sound card itself, with the output settings below. The effects don't apply to it."),
             _ => note("Play something to see what happens to the sound on its way out."),
         };
 
@@ -1488,6 +1496,11 @@ impl Shell {
                             .when(connected, |d| d.child(pill("disconnect", None, "Disconnect", false).on_click(cx.listener(|this, _, _, cx| this.disconnect(cx))))),
                     ),
             )
+            .child(self.option(
+                "Show MP3 songs from Audius",
+                "Independent artists, at 320 kbps at most. Off keeps Slipcurrent to lossless sources and your own files.",
+                switch("sw-mp3", self.state.show_mp3).on_click(cx.listener(|this, _, _, cx| this.set_show_mp3(!this.state.show_mp3, cx))),
+            ))
             .child(
                 div()
                     .flex()
@@ -1522,6 +1535,7 @@ impl Shell {
 
     fn side_panel(&mut self, side: Side, cx: &mut Cx) -> Div {
         let body = match side {
+            Side::Queue if self.sp.front => self.sp_queue(),
             Side::Queue => {
                 let pos = self.state.queue_pos;
                 let n = self.state.queue.len().saturating_sub(pos);

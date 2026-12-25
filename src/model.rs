@@ -48,6 +48,11 @@ impl Track {
         !matches!(self.source, Source::Local(_) | Source::Audius { downloadable: false, .. })
     }
 
+    /// From a source that has nothing better than MP3.
+    pub fn mp3_only(&self) -> bool {
+        matches!(self.source, Source::Audius { .. })
+    }
+
     pub fn lossless(&self) -> bool {
         self.bits.is_some() || ["flac", "wav", "aiff", "aif"].contains(&self.ext.as_str())
     }
@@ -127,6 +132,10 @@ pub struct State {
     pub server: Option<ServerLogin>,
     /// Client ID of the user's own Spotify app. The sign-in itself lives in the Credential Manager.
     pub spotify_id: String,
+    /// Spotify's background player has been set up.
+    pub spotify_player: bool,
+    /// Show Audius, which only has MP3.
+    pub show_mp3: bool,
     pub shuffle: bool,
     pub repeat: Repeat,
     pub queue: Vec<Track>,

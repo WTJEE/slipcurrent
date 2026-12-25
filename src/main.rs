@@ -7,6 +7,7 @@ mod library;
 mod model;
 mod net;
 mod paths;
+mod soloist;
 mod sources;
 mod spotify;
 mod ui;
