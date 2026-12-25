@@ -407,6 +407,8 @@ struct Renderer {
     chain: Chain,
     src: Option<Src>,
     src_rate: u32,
+    /// Rate of the samples waiting in `ready`.
+    ready_rate: u32,
     quant: Quantizer,
     ready: VecDeque<f64>,
     segments: VecDeque<Segment>,
@@ -438,6 +440,7 @@ impl Renderer {
             chain: Chain::new(48_000, dsp),
             src: None,
             src_rate: 0,
+            ready_rate: 0,
             quant: Quantizer::new(),
             ready: VecDeque::new(),
             segments: VecDeque::new(),
@@ -727,10 +730,46 @@ impl Renderer {
                     }
                 }
                 self.segments.push_back(Segment { token, start, frames: buf.len() / 2, info });
+                self.ready_rate = rate as u32;
                 self.join(&buf);
                 Ok(true)
             }
         }
+    }
+
+    /// Opens a device again while decoded sound is still waiting: after a longer pause,
+    /// or when another device was chosen.
+    fn resume(&mut self) -> Result<()> {
+        let rate = self.segments.front().map_or(self.ready_rate, |s| s.info.rate);
+        self.open_for(rate)?;
+        if let Some(to) = self.out.as_ref().map(|o| o.rate) {
+            self.rebase(to)?;
+        }
+        self.publish_path();
+        Ok(())
+    }
+
+    /// Converts what is waiting to the rate of a new device.
+    fn rebase(&mut self, to: u32) -> Result<()> {
+        let from = std::mem::replace(&mut self.ready_rate, to);
+        if from == to || from == 0 {
+            return Ok(());
+        }
+        self.unmix();
+        let mut out = vec![];
+        let mut src = Src::new(from, to)?;
+        src.push(self.ready.make_contiguous(), &mut out)?;
+        src.flush(&mut out)?;
+        // Every frame belongs to a song; rounding goes to the last one.
+        let k = to as f64 / from as f64;
+        for s in &mut self.segments {
+            s.frames = (s.frames as f64 * k).round() as usize;
+        }
+        let total: usize = self.segments.iter().map(|s| s.frames).sum();
+        out.resize(total * 2, 0.0);
+        self.ready = out.into();
+        self.src = if self.src_rate != 0 && self.src_rate != to { Some(Src::new(self.src_rate, to)?) } else { None };
+        Ok(())
     }
 
     fn needs_reopen(&self, rate: u32) -> bool {
@@ -759,6 +798,9 @@ impl Renderer {
         if self.held.is_some() {
             // More was queued after what looked like the end.
             self.ended = false;
+        }
+        if self.out.is_none() && !self.ready.is_empty() {
+            self.resume()?;
         }
         let period = self.out.as_ref().map_or(1, |o| o.period_frames);
         // To overlap two songs, the end of the first has to be here before the second begins.
@@ -913,8 +955,7 @@ mod tests {
         assert!(db < -100.0, "{db}");
     }
 
-    /// Two songs of a second each, a constant 0.5 and a constant -0.5.
-    fn overlap(blend: f64) -> (Vec<f64>, Vec<(u64, usize)>) {
+    fn renderer() -> Renderer {
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0),
             playing: AtomicBool::new(true),
@@ -925,7 +966,30 @@ mod tests {
             status: Default::default(),
             scope: Default::default(),
         });
-        let mut r = Renderer::new(bounded(1).1, shared, unbounded().0);
+        Renderer::new(bounded(1).1, shared, unbounded().0)
+    }
+
+    #[test]
+    fn waiting_sound_moves_to_a_device_with_another_rate() {
+        let mut r = renderer();
+        (r.ready_rate, r.src_rate) = (44_100, 44_100);
+        for (token, frames) in [(1, 10_000), (2, 20_000)] {
+            r.segments.push_back(Segment { token, start: 0.0, frames, info: SourceInfo::default() });
+            r.ready.extend(vec![0.25; frames * 2]);
+        }
+        r.rebase(48_000).unwrap();
+        let frames: Vec<usize> = r.segments.iter().map(|s| s.frames).collect();
+        assert_eq!(frames, [10_884, 21_769]);
+        assert_eq!(r.ready.len(), (10_884 + 21_769) * 2);
+        assert!((r.ready[20_000] - 0.25).abs() < 1e-3);
+        assert!(r.src.is_some(), "what follows has to be converted too");
+        r.rebase(48_000).unwrap();
+        assert_eq!(r.ready.len(), (10_884 + 21_769) * 2);
+    }
+
+    /// Two songs of a second each, a constant 0.5 and a constant -0.5.
+    fn overlap(blend: f64) -> (Vec<f64>, Vec<(u64, usize)>) {
+        let mut r = renderer();
         for (token, v) in [(1, 0.5), (2, -0.5)] {
             for _ in 0..10 {
                 if token != r.pulled {

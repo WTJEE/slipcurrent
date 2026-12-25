@@ -184,6 +184,7 @@ pub struct Shell {
     bands: Vec<f32>,
     tint: String,
     waves: waves::Waves,
+    window_w: Pixels,
     /// Pictures of the background that are no longer needed.
     spent: Vec<Arc<RenderImage>>,
     /// The window as it was last drawn, and whether it was drawn since the last tick.
@@ -381,9 +382,10 @@ impl Shell {
             lyrics: None,
             bands: vec![],
             tint: String::new(),
-            waves: waves::Waves::new(crate::glass::Palette::default().tones),
+            waves: waves::Waves::new(waves::BLUE),
             spent: vec![],
             room: waves::Room::default(),
+            window_w: px(0.),
             stage: Bounds::default(),
             seen: false,
             home_scroll: ScrollHandle::new(),
@@ -566,13 +568,15 @@ impl Shell {
         }
         let place = match self.view {
             View::NowPlaying => waves::Place::Stage,
-            View::Home if f32::from(self.home_scroll.offset().y) > -340.0 => waves::Place::Hero,
+            View::Home if f32::from(self.home_scroll.offset().y) > -self.room.head.1 - 70.0 => waves::Place::Hero,
             _ => waves::Place::Quiet,
         };
         let playing = !self.state.still && if self.sp.front { self.sp_playing() } else { self.status.playing && !self.status.buffering };
         // Spotify's sound is neither heard nor measured here; its waves follow the clock alone.
         let known = !self.sp.front && !self.bands.is_empty();
         let beat = known.then(|| self.bands.iter().take(8).sum::<f32>() / 8.0);
+        let tones = if self.tinted() { self.glass.borrow().palette().tones } else { waves::BLUE };
+        self.waves.colour(tones);
         let dt = self.stepped.elapsed().as_secs_f32().min(0.1);
         self.stepped = Instant::now();
         let mut moved = self.waves.advance(dt, place, self.room, playing, beat, &mut self.spent);
@@ -587,6 +591,11 @@ impl Shell {
                 self.waves.draw_line(b.size.width.into(), h, self.room.scale, self.progress(), &bands, shape.as_ref().map(|s| &s[..]), &mut self.spent);
                 moved = true;
             }
+        }
+        if place != waves::Place::Stage {
+            let bands = if known { self.bands.clone() } else { vec![] };
+            let wide = f32::from(self.window_w);
+            moved |= self.waves.draw_dock(wide, views::DOCK, self.room.scale, &bands, &mut self.spent);
         }
         let lens = self.tracks_bounds.borrow().get(&Drag::Lens).copied().filter(|_| place == waves::Place::Stage);
         match lens {
@@ -714,7 +723,6 @@ impl Shell {
             }
             Msg::Scene(key, b) => {
                 if key == self.tint {
-                    self.waves.colour(b.palette.tones);
                     self.glass.borrow_mut().set_scene(b);
                 }
             }
@@ -1612,7 +1620,12 @@ impl Shell {
     }
 
     fn accent(&self) -> Hsla {
-        self.glass.borrow().accent()
+        if self.tinted() { self.glass.borrow().accent() } else { rgb(0x6cb4ff).into() }
+    }
+
+    /// Whether what is on screen wears the colours of the cover.
+    fn tinted(&self) -> bool {
+        self.state.tinted || self.view == View::NowPlaying
     }
 
     // ---- pointer and keyboard --------------------------------------------

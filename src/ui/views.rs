@@ -14,8 +14,8 @@ const TEXT: f32 = 0.95;
 const SOFT: f32 = 0.66;
 const FAINT: f32 = 0.50;
 const CORNER: f32 = 12.0;
-/// Corners of the two glass bars.
-const ROUND: f32 = 26.0;
+/// Height of the player bar.
+pub(super) const DOCK: f32 = 88.0;
 const GAP: f32 = 18.0;
 /// Between the panels, and from them to the edge of the window.
 const SEAM: f32 = 12.0;
@@ -166,14 +166,14 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
-/// The one piece of glass above the content and the one below it. Everything else lies on plain black.
-fn glass_bar(radius: f32) -> Div {
-    div().relative().rounded(px(radius)).child(pane(Pane::Panel, radius))
+/// What everything lies on: nearly black, with a breath of blue.
+pub(super) fn ground() -> Hsla {
+    rgb(0x0c0d10).into()
 }
 
 /// A quiet field for the few things that need one.
 pub(super) fn sheet() -> Div {
-    div().relative().rounded(px(20.)).bg(ink(0.055))
+    div().relative().rounded(px(14.)).bg(ink(0.055))
 }
 
 /// Stands in for a cover where there is a list but no artwork, in the colour of the song.
@@ -201,8 +201,8 @@ pub(super) fn rule(left: f32) -> Div {
 }
 
 /// Lets content go under before it reaches the edge.
-fn shade(top: bool, high: f32) -> Div {
-    let d = div().absolute().left_0().w_full().h(px(high)).bg(linear_gradient(if top { 180. } else { 0. }, linear_color_stop(black(), 0.), linear_color_stop(black().opacity(0.), 1.)));
+fn shade(over: Hsla, top: bool, high: f32) -> Div {
+    let d = div().absolute().left_0().w_full().h(px(high)).bg(linear_gradient(if top { 180. } else { 0. }, linear_color_stop(over, 0.), linear_color_stop(over.opacity(0.), 1.)));
     if top { d.top_0() } else { d.bottom_0() }
 }
 
@@ -377,7 +377,7 @@ impl Shell {
                     .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Slipcurrent")),
             )
             .child(
-                glass_bar(23.).w(px(middle)).flex_shrink(1.).min_w_0().h_full().child(
+                div().relative().rounded(px(23.)).bg(ink(0.07)).w(px(middle)).flex_shrink(1.).min_w_0().h_full().child(
                     div()
                         .relative()
                         .size_full()
@@ -440,7 +440,7 @@ impl Shell {
             .text_size(px(14.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink(if on { TEXT } else { 0.60 }))
-            .when(!on, |d| d.hover(|s| s.text_color(ink(TEXT))))
+            .map(|d| if on { d.bg(ink(0.08)) } else { d.hover(|s| s.text_color(ink(TEXT))) })
             .child(icon(name, 19., if on { self.accent() } else { ink(0.60) }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
@@ -590,7 +590,7 @@ impl Shell {
                         .size_full()
                         .pb(px(20.)),
                     )
-                    .child(shade(false, 34.)),
+                    .child(shade(ground(), false, 34.)),
             )
     }
 
@@ -1065,7 +1065,7 @@ impl Shell {
         };
         let mut page = Self::scroll("home").track_scroll(&self.home_scroll).child(
             div()
-                .h(px(206.))
+                .h(px(self.room.head.1 * 0.80))
                 .flex_none()
                 .flex()
                 .items_end()
@@ -1089,7 +1089,9 @@ impl Shell {
                     let on = self.current.as_ref().is_some_and(|c| c.id == t.id);
                     let color = if on { self.accent() } else { ink(TEXT) };
                     div()
-                        .rounded(px(CORNER))
+                        .rounded(px(10.))
+                        .bg(ink(0.055))
+                        .pl(px(7.))
                         .id(("recent", i))
                         .w(px(w))
                         .h(px(56.))
@@ -1098,7 +1100,7 @@ impl Shell {
                         .items_center()
                         .gap(px(12.))
                         .cursor_pointer()
-                        .hover(|s| s.opacity(0.8))
+                        .hover(|s| s.bg(ink(0.10)))
                         .child(art(cover, &t.album_key(), 42., 6., false))
                         .child(two_lines(t.title.clone(), t.artist.clone(), color))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1984,6 +1986,15 @@ impl Shell {
                 })),
             ))
             .child(self.option(
+                "Colours from the cover",
+                "Paints the whole window in the colours of the song. Off keeps it blue; the full player always follows the cover.",
+                switch("sw-tint", self.state.tinted).on_click(cx.listener(|this, _, _, cx| {
+                    this.state.tinted ^= true;
+                    this.dirty = true;
+                    cx.notify();
+                })),
+            ))
+            .child(self.option(
                 "Show MP3 songs from Audius",
                 "Independent artists, at 320 kbps at most. Off keeps Slipcurrent to lossless sources and your own files.",
                 switch("sw-mp3", self.state.show_mp3).on_click(cx.listener(|this, _, _, cx| this.set_show_mp3(!this.state.show_mp3, cx))),
@@ -2070,7 +2081,8 @@ impl Shell {
         };
         div()
             .relative()
-            .child(seam().left_0())
+            .rounded(px(14.))
+            .bg(ink(0.04))
             .w(px(self.side_w.1))
             .flex_none()
             .h_full()
@@ -2084,7 +2096,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(body)
-                    .child(shade(false, 40.)),
+                    .child(shade(rgb(0x16171a).into(), false, 40.).rounded_b(px(14.))),
             )
     }
 
@@ -2422,7 +2434,8 @@ impl Shell {
             .when(!sp, |d| d.child(self.side_btn("b-lyrics", "lyrics", "Lyrics", Side::Lyrics, cx)))
             .child(self.side_btn("b-queue", "queue", "Up next", Side::Queue, cx))
             .child(self.volume(cx));
-        glass_bar(ROUND).h(px(82.)).flex_none().child(
+        // Reaches the edges of the window; its waves are drawn beneath it by `Frame`.
+        div().h(px(DOCK)).mx(px(-SEAM)).mb(px(-SEAM)).flex_none().bg(ink(0.055)).border_t_1().border_color(ink(0.07)).child(
             div()
                 .relative()
                 .size_full()
@@ -2674,6 +2687,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = window.viewport_size();
         let (vw, vh) = (f32::from(view.width), f32::from(view.height));
+        self.window_w = view.width;
         let full = self.view == View::NowPlaying;
         let side = self.side.filter(|_| !full);
         self.side_w = if vw < 1200.0 { (216.0, 250.0) } else { (270.0, 300.0) };
@@ -2683,12 +2697,12 @@ impl Render for Shell {
         let scale = window.scale_factor();
         let (x, y) = (SEAM * 2.0 + self.side_w.0, SEAM * 2.0 + 46.0);
         (self.stage, self.room) = if full {
-            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, cloud: (0.0, 0.0) })
+            (Bounds::new(point(px(0.), px(0.)), view), waves::Room { w: vw, h: vh, scale, head: (0.0, 0.0) })
         } else {
-            // The cloud hovers at the right end of the greeting.
-            let r = (self.page_w * 0.135).clamp(70.0, 98.0);
-            let high = vh - y - SEAM * 2.0 - 82.0;
-            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, cloud: (middle - PAD - r * 1.5, r) })
+            // The head stands at the right end of the greeting.
+            let high = vh - y - SEAM - DOCK;
+            let tall = (high * 0.44).clamp(230.0, 420.0).min(self.page_w * 0.52);
+            (Bounds::new(point(px(x), px(y)), size(px(middle), px(high))), waves::Room { w: middle, h: high, scale, head: (middle - PAD - tall * 0.42, tall) })
         };
 
         let body = if full {
@@ -2725,8 +2739,7 @@ impl Render for Shell {
                         .min_h_0()
                         .flex()
                         .child(self.sidebar(cx))
-                        // The content lies on black itself; only the bars above and below it are glass.
-                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().child(page).child(shade(true, if self.view == View::Home { 26. } else { 0. })).child(shade(false, 40.)))
+                        .child(div().w(px(middle)).ml(px(SEAM)).when(side.is_some(), |d| d.mr(px(SEAM))).flex_none().h_full().px(px(PAD)).when(self.view != View::Home, |d| d.pt(px(22.))).relative().flex().flex_col().overflow_hidden().child(page).child(shade(ground(), true, if self.view == View::Home { 26. } else { 0. })).child(shade(ground(), false, 40.)))
                         .children(panel),
                 )
                 .child(self.capsule(vw > 1180.0, cx))
@@ -2814,11 +2827,11 @@ impl Render for Frame {
             window.request_animation_frame();
         }
         let all = Bounds::new(point(px(0.), px(0.)), view);
-        // Colour is for the player. The library stays on plain black.
+        // Colour is for the player. The library stays on the plain ground.
         let full = self.shell.read(cx).view == View::NowPlaying;
         let floor = self.floor.as_ref().filter(|_| full).map(|f| picture(f.0.clone(), all, all));
         let before = self.before.as_ref().filter(|_| full).zip(fade).map(|(b, k)| div().absolute().inset_0().size_full().opacity(1.0 - k * k * (3.0 - 2.0 * k)).child(picture(b.0.clone(), all, all)));
-        let (hills, line, ring, time) = self.shell.update(cx, |s, _| {
+        let (hills, line, ring, dock, time) = self.shell.update(cx, |s, _| {
             s.seen = true;
             for old in s.spent.drain(..) {
                 window.drop_image(old).ok();
@@ -2843,17 +2856,22 @@ impl Render for Frame {
                 let at = Bounds::new(point(b.center().x - side / 2.0, b.center().y - side / 2.0), size(side, side));
                 picture(img, at, at)
             });
-            (hills, line, ring, s.waves.clock())
+            let dock = s.waves.dock().filter(|_| !full).map(|img| {
+                let at = Bounds::new(point(px(0.), view.height - px(DOCK)), size(view.width, px(DOCK)));
+                picture(img, at, at)
+            });
+            (hills, line, ring, dock, s.waves.clock())
         });
         div()
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(black())
+            .bg(ground())
             .children(floor)
             .children(before)
             .children(hills)
             .children(ring)
+            .children(dock)
             .child(self.shell.clone().cached(StyleRefinement::default().absolute().inset_0().size_full()))
             .children(line)
             .child(

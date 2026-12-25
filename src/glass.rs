@@ -82,7 +82,7 @@ pub fn floor(p: &Palette, w: u32, h: u32) -> Arc<RenderImage> {
         let v = y as f32 / fh;
         let rows = spots.map(|s| (-((v - s.1) / s.3).powi(2)).exp() * s.5);
         for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut c: Rgb = [0.0; 3];
+            let mut c: Rgb = [0.036, 0.038, 0.047];
             for i in 0..4 {
                 let k = columns[x][i] * rows[i];
                 for n in 0..3 {
@@ -99,8 +99,6 @@ pub fn floor(p: &Palette, w: u32, h: u32) -> Arc<RenderImage> {
 /// What a sheet of glass is for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Pane {
-    /// The bars above and below the content.
-    Panel,
     /// The round lens in the player.
     Lens,
 }
@@ -111,7 +109,6 @@ fn pane_pixels(kind: Pane, w: usize, h: usize, radius: f32, scale: f32) -> Vec<u
     let radius = radius.min(fw / 2.0).min(fh / 2.0);
     let (hx, hy) = (fw / 2.0 - radius, fh / 2.0 - radius);
     let (veil, sheen, line) = match kind {
-        Pane::Panel => (0.72, 0.082, 0.36),
         Pane::Lens => (0.62, 0.15, 0.85),
     };
     let mut out = vec![0u8; w * h * 4];
@@ -550,7 +547,7 @@ mod tests {
 
     #[test]
     fn glass_is_cut_to_shape_and_lets_light_through() {
-        let px = pane_pixels(Pane::Panel, 270, 600, 20.0, 1.0);
+        let px = pane_pixels(Pane::Lens, 270, 600, 20.0, 1.0);
         assert_eq!(px[3], 0, "corner must be cut");
         let mid = px[(300 * 270 + 135) * 4 + 3];
         assert!((90..230).contains(&mid), "{mid}");

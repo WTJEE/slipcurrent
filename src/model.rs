@@ -140,6 +140,8 @@ pub struct State {
     pub spotify_loudness: usize,
     /// Show Audius, which only has MP3.
     pub show_mp3: bool,
+    /// The whole window follows the cover, not only the full player.
+    pub tinted: bool,
     /// No moving background.
     pub still: bool,
     pub shuffle: bool,
