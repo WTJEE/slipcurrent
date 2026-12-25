@@ -15,6 +15,16 @@ mod ui;
 
 use gpui::*;
 
+actions!(slipcurrent, [Quit, Hide]);
+
+/// The menu at the top of the screen, which a Mac expects.
+fn menu(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-w", Quit, None), KeyBinding::new("cmd-h", Hide, None)]);
+    cx.set_menus([Menu::new("Slipcurrent").items([MenuItem::action("Hide Slipcurrent", Hide), MenuItem::separator(), MenuItem::action("Quit Slipcurrent", Quit)])]);
+}
+
 /// Static weights cut from Inter (SIL Open Font License).
 const INTER: [&[u8]; 4] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
@@ -28,6 +38,9 @@ fn main() {
         return;
     }
     gpui_platform::application().with_assets(ui::icons::Icons).run(|cx: &mut App| {
+        if cfg!(target_os = "macos") {
+            menu(cx);
+        }
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         if let Err(e) = cx.text_system().add_fonts(INTER.iter().map(|f| (*f).into()).collect()) {
             eprintln!("Inter could not be loaded, using the system font: {e}");
@@ -39,8 +52,9 @@ fn main() {
             titlebar: Some(TitlebarOptions {
                 title: Some("Slipcurrent".into()),
                 appears_transparent: true,
-                traffic_light_position: None,
+                traffic_light_position: Some(point(px(24.), px(28.))),
             }),
+            app_owns_titlebar_drag: true,
             app_id: Some("Slipcurrent".into()),
             ..Default::default()
         };

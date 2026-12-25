@@ -92,6 +92,10 @@ fn paint_bars(b: Bounds<Pixels>, color: Hsla, time: Option<f32>, window: &mut Wi
     }
 }
 
+const MAC: bool = cfg!(target_os = "macos");
+/// Room for the three buttons a Mac puts into the corner of a window.
+const LIGHTS: f32 = if MAC { 70.0 } else { 0.0 };
+
 struct Tip(SharedString);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -356,9 +360,19 @@ fn switch(id: &'static str, on: bool) -> Stateful<Div> {
 
 /// Hour of the day where the user is.
 fn local_hour() -> u16 {
-    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    t.wHour
+    #[cfg(windows)]
+    {
+        let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+        t.wHour
+    }
+    #[cfg(not(windows))]
+    // SAFETY: both structures are plain numbers that live through the calls.
+    unsafe {
+        let (now, mut t) = (libc::time(std::ptr::null_mut()), std::mem::zeroed());
+        libc::localtime_r(&now, &mut t);
+        t.tm_hour as u16
+    }
 }
 
 type Cx<'a> = Context<'a, Shell>;
@@ -397,6 +411,10 @@ impl Shell {
     }
 
     fn window_buttons(&self) -> Div {
+        if MAC {
+            // They are on the other side and drawn by the system.
+            return div().flex_none();
+        }
         let b = |id: &'static str, name: &str, area| {
             div()
                 .id(id)
@@ -436,7 +454,7 @@ impl Shell {
                 div()
                     .w(px(self.side_w.0 + SEAM))
                     .h_full()
-                    .pl(px(12.))
+                    .pl(px(12. + LIGHTS))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -1573,7 +1591,7 @@ impl Shell {
             let work = if even > 0 { format!("Volume levelling, {}", crate::soloist::LOUDNESS[even].0.to_lowercase()) } else { "None".into() };
             let text = match (lossless, out.exclusive) {
                 (true, true) => "Lossless, straight to your sound card.",
-                (true, false) => "Lossless from Spotify, then through the Windows mixer. Exclusive mode skips the mixer.",
+                (true, false) => "Lossless from Spotify, then through the system's mixer. Exclusive mode skips the mixer.",
                 _ if self.state.spotify_quality == 0 => "Spotify is sending less than lossless. Check that your plan includes it and that this song has it.",
                 _ => "Choose Lossless below for full quality.",
             };
@@ -1610,7 +1628,7 @@ impl Shell {
         let text = if p.bit_perfect {
             "Bit-perfect: your DAC gets exactly the samples in the file."
         } else if !p.exclusive {
-            "Sound goes through the Windows mixer. Exclusive mode skips it."
+            "Sound goes through the system's mixer. Exclusive mode skips it."
         } else if s.bits.is_none() {
             "This file is lossy. Look for a FLAC version for full quality."
         } else if p.resampled && !out.upsample {
@@ -1840,7 +1858,7 @@ impl Shell {
         let (dsp, out) = (self.state.dsp.clone(), self.state.output.clone());
         let purest = out.exclusive && !out.upsample && !dsp.colours() && self.state.spotify_quality == 0 && self.state.spotify_loudness == 0;
 
-        let mut devices = vec![(None, "Windows default device".to_string())];
+        let mut devices = vec![(None, (if MAC { "Mac's default device" } else { "Windows default device" }).to_string())];
         devices.extend(self.devices.iter().map(|d| (Some(d.id.clone()), d.name.clone())));
         let devices: Vec<_> = devices
             .into_iter()
@@ -1966,7 +1984,7 @@ impl Shell {
                 group("Output")
                     .child(self.option(
                         "Exclusive mode",
-                        "Skips the Windows mixer and matches your DAC to the song. Other apps are silent while music plays.",
+                        "Skips the system's mixer and matches your DAC to the song. Other apps are silent while music plays.",
                         switch("sw-ex", out.exclusive).on_click(cx.listener(|this, _, _, cx| {
                             this.state.output.exclusive ^= true;
                             this.push_output();
@@ -2086,7 +2104,7 @@ impl Shell {
             Fetch::Loading => "Connecting…".to_string(),
             Fetch::Failed(e) => e.clone(),
             _ if connected => "Connected. Search it under My server.".into(),
-            _ => "Navidrome, Gonic, Airsonic and other Subsonic-compatible servers. Your password is kept in Windows Credential Manager.".into(),
+            _ => format!("Navidrome, Gonic, Airsonic and other Subsonic-compatible servers. Your password is kept in {}.", if MAC { "your Mac's Keychain" } else { "Windows Credential Manager" }),
         };
         let sleeping = self.sleep_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60));
         let timers: Vec<_> = [15u64, 30, 60, 90]
@@ -2102,10 +2120,10 @@ impl Shell {
         let keys = [
             ("Space", "play or pause"),
             ("← →", "skip 5 seconds"),
-            ("Ctrl + ← →", "previous or next song"),
+            (if MAC { "⌘ ← →" } else { "Ctrl + ← →" }, "previous or next song"),
             ("↑ ↓, M", "volume, mute"),
             ("S, R, L", "shuffle, repeat, like"),
-            ("Ctrl + F", "search"),
+            (if MAC { "⌘ F" } else { "Ctrl + F" }, "search"),
         ];
         Self::scroll("settings")
             .gap(px(28.))
@@ -3049,6 +3067,7 @@ impl Render for Shell {
                         .flex_none()
                         .flex()
                         .items_center()
+                        .child(div().relative().w(px(LIGHTS)).h_full().child(grip(WindowControlArea::Drag)))
                         .child(div().size(px(42.)).flex().items_center().justify_center().child(div().child(
                             icon_btn("back", "down", "Close full view", ink(0.9)).on_click(cx.listener(|this, _, _, cx| if this.history.is_empty() { this.go(View::Home, cx) } else { this.back(cx) })),
                         )))
@@ -3217,6 +3236,13 @@ impl Render for Frame {
             .child(
                 canvas(|_, window, _| GRIPS.with_borrow(|v| v.iter().map(|(area, b)| (*area, window.insert_hitbox(*b, HitboxBehavior::Normal))).collect::<Vec<_>>()), move |_, grips, window, _| {
                     for (area, place) in grips {
+                        #[cfg(target_os = "macos")]
+                        window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
+                            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left && area == WindowControlArea::Drag && place.is_hovered(window) {
+                                if e.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+                            }
+                        });
+                        #[cfg(not(target_os = "macos"))]
                         window.insert_window_control_hitbox(area, place);
                     }
                     for (img, at, mask) in tiles {

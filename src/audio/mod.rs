@@ -460,8 +460,7 @@ impl Renderer {
     }
 
     fn run(mut self) {
-        let _ = wasapi::initialize_mta();
-        pro_audio_priority();
+        output::prefer_this_thread();
         let mut idle_since = Instant::now();
         loop {
             self.sync_generation();
@@ -485,6 +484,9 @@ impl Renderer {
                 // Unplugged or taken over: reopen on whatever is available now.
                 self.out = None;
                 self.running = false;
+                if e.is::<output::Moved>() {
+                    continue;
+                }
                 if self.retry_at.elapsed() > Duration::from_secs(5) {
                     let _ = self.ev.send(Event::Notice(format!("Audio device: {e}")));
                 }
@@ -588,21 +590,18 @@ impl Renderer {
         let mut st = self.shared.status.lock();
         let resampled = o.rate != st.source.rate;
         let processed = !self.untouched();
-        let out_bits = match o.sample {
-            Sample::Int { valid, .. } => valid as u32,
-            Sample::Float32 => 0,
-        };
         st.path = Some(SignalPath {
             device: o.device.clone(),
             exclusive: o.exclusive,
             rate: o.rate,
             bits: match o.sample {
                 Sample::Int { valid, .. } => format!("{valid} bit"),
+                Sample::Float32 if o.exact_bits > 0 => format!("{} bit", o.exact_bits),
                 Sample::Float32 => "32 bit float".into(),
             },
             resampled,
             processed,
-            bit_perfect: o.exclusive && !resampled && !processed && st.source.bits.is_some_and(|b| b <= out_bits),
+            bit_perfect: o.exclusive && !resampled && !processed && st.source.bits.is_some_and(|b| b <= o.exact_bits),
         });
     }
 
@@ -833,8 +832,7 @@ impl Renderer {
         if self.running && !out.wait() {
             anyhow::bail!("the device stopped responding");
         }
-        // Exclusive event mode always takes exactly one full buffer.
-        let want = if out.exclusive { out.period_frames } else { out.writable()? };
+        let want = out.writable()?;
         if want == 0 {
             return Ok(());
         }
@@ -879,8 +877,7 @@ impl Renderer {
         // The last buffer is still in the hardware.
         if self.running {
             if let Some(o) = &self.out {
-                o.wait();
-                o.wait();
+                o.drain();
             }
         }
         self.halt();
@@ -914,15 +911,6 @@ impl Renderer {
                 self.segments.pop_front();
             }
         }
-    }
-}
-
-fn pro_audio_priority() {
-    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
-    let mut index = 0;
-    // SAFETY: `task` is a valid nul-terminated wide string and `index` outlives the call.
-    unsafe {
-        windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index);
     }
 }
 

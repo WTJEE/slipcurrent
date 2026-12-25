@@ -100,18 +100,22 @@ impl TextInput {
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        // Ctrl+Alt is AltGr, which types Polish letters.
-        let ctrl = m.control && !m.alt;
+        let ctrl = super::command_key(&m);
+        // A Mac jumps by words with Option and to either end with Command.
+        let word = if cfg!(target_os = "macos") { m.alt } else { ctrl };
+        let far = cfg!(target_os = "macos") && ctrl;
         let sel = self.selection.clone();
         match e.keystroke.key.as_str() {
             "left" if !m.shift && !sel.is_empty() => self.move_to(sel.start, false, cx),
             "right" if !m.shift && !sel.is_empty() => self.move_to(sel.end, false, cx),
-            "left" => self.move_to(self.prev(self.cursor(), ctrl), m.shift, cx),
-            "right" => self.move_to(self.next(self.cursor(), ctrl), m.shift, cx),
+            "left" if far => self.move_to(0, m.shift, cx),
+            "right" if far => self.move_to(self.text.len(), m.shift, cx),
+            "left" => self.move_to(self.prev(self.cursor(), word), m.shift, cx),
+            "right" => self.move_to(self.next(self.cursor(), word), m.shift, cx),
             "home" => self.move_to(0, m.shift, cx),
             "end" => self.move_to(self.text.len(), m.shift, cx),
-            "backspace" if sel.is_empty() => self.replace(self.prev(sel.start, ctrl)..sel.start, "", cx),
-            "delete" if sel.is_empty() => self.replace(sel.end..self.next(sel.end, ctrl), "", cx),
+            "backspace" if sel.is_empty() => self.replace(self.prev(sel.start, word)..sel.start, "", cx),
+            "delete" if sel.is_empty() => self.replace(sel.end..self.next(sel.end, word), "", cx),
             "backspace" | "delete" => self.replace(sel, "", cx),
             "enter" => cx.emit(InputEvent::Enter),
             "escape" => cx.emit(InputEvent::Escape),

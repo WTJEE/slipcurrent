@@ -97,7 +97,7 @@ impl Track {
 pub struct ServerLogin {
     pub url: String,
     pub user: String,
-    /// Lives in the Windows Credential Manager, never on disk.
+    /// Lives in Windows' Credential Manager or a Mac's Keychain, never on disk.
     #[serde(skip)]
     pub password: String,
 }

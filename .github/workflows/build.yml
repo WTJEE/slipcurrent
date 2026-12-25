@@ -1,0 +1,119 @@
+# Tests and builds every push for Windows and Mac. When the version in Cargo.toml is new,
+# a push to main also publishes a release with both.
+name: Build
+
+on:
+  push:
+    branches: [main, mac]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # GPUI's paths grow too long for the linker otherwise.
+      CARGO_TARGET_DIR: C:\t
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: C:\t
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Pack
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory out, pack | Out-Null
+          Copy-Item C:\t\release\slipcurrent.exe pack\Slipcurrent.exe
+          Compress-Archive pack\Slipcurrent.exe "out\Slipcurrent-$v-windows.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo test --release --locked
+      - name: Sound on this machine
+        run: cargo test --release --locked coreaudio -- --ignored --nocapture
+        continue-on-error: true
+      - name: Spotify's player on this machine
+        run: SLIPCURRENT_HOME="$RUNNER_TEMP/soloist" cargo test --release --locked the_real_player -- --ignored --nocapture
+        continue-on-error: true
+      - run: cargo build --release --locked
+      - run: cargo build --release --locked --target x86_64-apple-darwin
+      - name: One program for both chips
+        run: |
+          mkdir out
+          lipo -create -output "$RUNNER_TEMP/slipcurrent" target/release/slipcurrent target/x86_64-apple-darwin/release/slipcurrent
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sh tools/mac/bundle.sh "$RUNNER_TEMP/slipcurrent" "$v" "$RUNNER_TEMP/bundle"
+          mv "$RUNNER_TEMP/bundle"/*.dmg out/
+      - name: Start it from the disk image
+        run: |
+          mkdir seen
+          hdiutil attach -quiet -mountpoint "$RUNNER_TEMP/disk" out/*.dmg
+          SLIPCURRENT_HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/disk/Slipcurrent.app/Contents/MacOS/Slipcurrent" > seen/log.txt 2>&1 &
+          pid=$!
+          sleep 12
+          screencapture -x seen/screen.png || true
+          ps -o %cpu,rss,etime -p $pid | tee seen/load.txt
+          kill -0 $pid
+          kill $pid
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seen
+          path: seen
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: [windows, mac]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{windows,mac}"
+          merge-multiple: true
+          path: out
+      - name: Publish if this version is new
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "v$v is already out. Raise the version in Cargo.toml for a new release."
+            exit 0
+          fi
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          gh release create "v$v" out/* --target "$GITHUB_SHA" --title "Slipcurrent $v" --notes-file tools/release.md --generate-notes

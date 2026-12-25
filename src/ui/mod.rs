@@ -1795,7 +1795,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        let ctrl = m.control && !m.alt;
+        let ctrl = command_key(&m);
         match key {
             "f" | "k" if ctrl => {
                 self.go(View::Search, cx);
@@ -1803,6 +1803,7 @@ impl Shell {
                 window.focus(&f, cx);
                 return;
             }
+            "m" if ctrl && cfg!(target_os = "macos") => return window.minimize_window(),
             "right" if ctrl => return self.skip(cx),
             "left" if ctrl => return self.previous(cx),
             _ => {}
@@ -1812,7 +1813,7 @@ impl Shell {
             .chain(&self.login)
             .chain([&self.sp.field, &self.sp.key])
             .any(|i| i.read(cx).focus.is_focused(window));
-        if typing {
+        if typing || m.platform {
             return;
         }
         match key {
@@ -1846,6 +1847,12 @@ fn shuffle<T>(v: &mut [T]) {
 
 pub fn songs(n: usize) -> String {
     format!("{n} {}", if n == 1 { "song" } else { "songs" })
+}
+
+/// Whether the key for shortcuts is held: Command on a Mac, Ctrl elsewhere.
+fn command_key(m: &Modifiers) -> bool {
+    // Ctrl+Alt is AltGr, which types Polish letters.
+    if cfg!(target_os = "macos") { m.platform } else { m.control && !m.alt }
 }
 
 fn media_controls(window: &Window, tx: Sender<MediaControlEvent>) -> Option<MediaControls> {

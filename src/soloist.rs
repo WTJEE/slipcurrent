@@ -17,7 +17,16 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{Message, WebSocket};
 
+#[cfg(windows)]
 const PACKAGE: &str = "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
+#[cfg(target_os = "macos")]
+const PACKAGE: &str = "https://soloist-builds.spotifycdn.com/soloist_release_osx_arm64.tar.gz";
+/// Spotify has no player for Macs with an Intel chip.
+const EXISTS: bool = cfg!(any(windows, target_arch = "aarch64"));
+#[cfg(windows)]
+const PROGRAM: &str = "soloist.exe";
+#[cfg(not(windows))]
+const PROGRAM: &str = "soloist";
 /// Where the user makes their own key.
 pub const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 /// Builds stop working 90 days after they were made, so they are replaced well before that.
@@ -97,7 +106,14 @@ pub const LOUDNESS: [(&str, &str); 4] = [("Off", "off"), ("Quiet", "quiet"), ("N
 
 /// Name shown in Spotify's list of devices.
 pub fn device_name() -> String {
-    format!("Slipcurrent ({})", std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()))
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        #[cfg(windows)]
+        let name = std::env::var("COMPUTERNAME").ok();
+        #[cfg(not(windows))]
+        let name = Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|n| !n.is_empty());
+        format!("Slipcurrent ({})", name.as_deref().unwrap_or(if cfg!(windows) { "PC" } else { "Mac" }))
+    });
+    NAME.clone()
 }
 
 fn home() -> PathBuf {
@@ -105,7 +121,7 @@ fn home() -> PathBuf {
 }
 
 fn exe() -> PathBuf {
-    home().join("soloist.exe")
+    home().join(PROGRAM)
 }
 
 /// Deletes the player with its key and its pairing.
@@ -119,16 +135,42 @@ pub fn forget() {
 /// Only one Soloist may use the data folder at a time.
 static RUNNING: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
 
-fn unpack(zip: &[u8]) -> Result<Vec<u8>, String> {
-    let bad = |_| "Spotify's download was damaged. Try again.".to_string();
-    let mut a = zip::ZipArchive::new(Cursor::new(zip)).map_err(bad)?;
-    let f = a.by_name("soloist.exe").map_err(bad)?;
+const DAMAGED: &str = "Spotify's download was damaged. Try again.";
+/// More than the program will ever need.
+const LIMIT: u64 = 256 << 20;
+
+#[cfg(windows)]
+fn unpack(package: &[u8]) -> Result<Vec<u8>, String> {
+    let bad = |_| DAMAGED.to_string();
+    let mut a = zip::ZipArchive::new(Cursor::new(package)).map_err(bad)?;
+    let f = a.by_name(PROGRAM).map_err(bad)?;
     let mut out = vec![];
-    f.take(256 << 20).read_to_end(&mut out).map_err(|_| "Spotify's download was damaged. Try again.".to_string())?;
-    if out.starts_with(b"MZ") { Ok(out) } else { Err("Spotify's download was damaged. Try again.".into()) }
+    f.take(LIMIT).read_to_end(&mut out).map_err(|_| DAMAGED.to_string())?;
+    if out.starts_with(b"MZ") { Ok(out) } else { Err(DAMAGED.into()) }
+}
+
+#[cfg(not(windows))]
+fn unpack(package: &[u8]) -> Result<Vec<u8>, String> {
+    let bad = |_| DAMAGED.to_string();
+    let mut a = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(package)).take(2 * LIMIT));
+    for f in a.entries().map_err(bad)? {
+        let f = f.map_err(bad)?;
+        let ours = f.header().entry_type().is_file() && f.path().is_ok_and(|p| p.file_name().is_some_and(|n| n == PROGRAM));
+        if ours {
+            let mut out = vec![];
+            f.take(LIMIT).read_to_end(&mut out).map_err(bad)?;
+            // A program for one kind of chip, or for several.
+            let program = out.starts_with(&[0xCF, 0xFA, 0xED, 0xFE]) || out.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]);
+            return if program { Ok(out) } else { Err(DAMAGED.into()) };
+        }
+    }
+    Err(DAMAGED.into())
 }
 
 fn download(tell: &dyn Fn(Event)) -> Result<(), String> {
+    if !EXISTS {
+        return Err("Spotify's player only runs on Macs with an Apple chip. Everything else in Slipcurrent works on this one.".into());
+    }
     let url = MOCK.map_or(PACKAGE.to_string(), |m| format!("{m}/soloist.zip"));
     let failed = |_| "Couldn't download Spotify's player. Check your connection.".to_string();
     let mut r = ureq::get(&url).call().map_err(failed)?;
@@ -152,6 +194,8 @@ fn download(tell: &dyn Fn(Event)) -> Result<(), String> {
     let write = || {
         std::fs::create_dir_all(home())?;
         std::fs::write(&tmp, unpack(&data).map_err(std::io::Error::other)?)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
         crate::paths::settle(&tmp, &exe())
     };
     write().map_err(|e| format!("Couldn't save Spotify's player: {e}"))
@@ -231,10 +275,29 @@ fn tie_to_us(c: &Child) {
     unsafe { AssignProcessToJobObject(*JOB as _, c.as_raw_handle() as _) };
 }
 
+/// Without job objects a crash can leave the player behind, so an old one is ended before
+/// the next starts.
 #[cfg(not(windows))]
-fn tie_to_us(_: &Child) {}
+fn tie_to_us(c: &Child) {
+    std::fs::write(home().join("running.pid"), c.id().to_string()).ok();
+}
+
+#[cfg(not(windows))]
+fn end_leftover() {
+    let file = home().join("running.pid");
+    let Some(pid) = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
+    // The number may belong to another program by now.
+    let path = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    if path.is_ok_and(|p| Path::new(&p) == exe()) {
+        Command::new("kill").arg(pid.to_string()).status().ok();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::fs::remove_file(file).ok();
+}
 
 fn launch(s: &Setup) -> Result<Child, String> {
+    #[cfg(not(windows))]
+    end_leftover();
     for f in ["ws.port", "ws.addr"] {
         std::fs::remove_file(data_dir().join(f)).ok();
     }
@@ -601,17 +664,41 @@ mod tests {
         assert!(with_quality(&new, 3).ends_with("audio.play_bitrate_enumeration=3\naudio.play_bitrate_non_metered_enumeration=3\n"));
     }
 
+    #[cfg(windows)]
+    fn pack(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
+        z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(body).unwrap();
+        z.finish().unwrap().into_inner()
+    }
+
+    #[cfg(not(windows))]
+    fn pack(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(vec![], Default::default()));
+        let mut h = tar::Header::new_gnu();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o755);
+        t.append_data(&mut h, format!("package/{name}"), body).unwrap();
+        t.into_inner().unwrap().finish().unwrap()
+    }
+
     #[test]
     fn only_a_program_comes_out_of_the_package() {
-        let pack = |name: &str, body: &[u8]| {
-            let mut z = zip::ZipWriter::new(Cursor::new(vec![]));
-            z.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(body).unwrap();
-            z.finish().unwrap().into_inner()
-        };
-        assert_eq!(unpack(&pack("soloist.exe", b"MZ123")), Ok(b"MZ123".to_vec()));
-        assert!(unpack(&pack("soloist.exe", b"<html>")).is_err());
-        assert!(unpack(&pack("other.exe", b"MZ")).is_err());
+        let good: &[u8] = if cfg!(windows) { b"MZ123" } else { &[0xCF, 0xFA, 0xED, 0xFE, 1] };
+        assert_eq!(unpack(&pack(PROGRAM, good)), Ok(good.to_vec()));
+        assert!(unpack(&pack(PROGRAM, b"<html>")).is_err());
+        assert!(unpack(&pack("other", good)).is_err());
         assert!(unpack(b"nope").is_err());
+    }
+
+    /// Set `SLIPCURRENT_HOME` to a throwaway folder for this one.
+    #[test]
+    #[ignore = "downloads Spotify's player"]
+    fn the_real_player_starts() {
+        assert!(std::env::var_os("SLIPCURRENT_HOME").is_some(), "would touch the real profile");
+        download(&|_| ()).unwrap();
+        let o = command().arg("--version").output().unwrap();
+        println!("{}", String::from_utf8_lossy(&o.stdout));
+        assert!(o.status.success(), "{o:?}");
     }
 }
