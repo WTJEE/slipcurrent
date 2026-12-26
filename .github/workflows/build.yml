@@ -18,6 +18,8 @@ permissions:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: never
+  # Optional, public by nature: lets the owner and up to five people they add skip the Client ID.
+  SLIPCURRENT_SPOTIFY_ID: ${{ vars.SPOTIFY_CLIENT_ID }}
 
 jobs:
   windows:

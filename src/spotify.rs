@@ -22,7 +22,11 @@ use crate::net::enc;
 pub const REDIRECT: &str = "http://127.0.0.1:8898/callback";
 const PORT: u16 = 8898;
 /// A Client ID put in while compiling, so that the people this build is for don't have to bring one.
-pub const BUILT_IN: Option<&str> = option_env!("SLIPCURRENT_SPOTIFY_ID");
+pub const BUILT_IN: Option<&str> = match option_env!("SLIPCURRENT_SPOTIFY_ID") {
+    // An empty setting on the build server means none.
+    Some(id) if !id.is_empty() => Some(id),
+    _ => None,
+};
 const SCOPES: &str = "playlist-read-private playlist-read-collaborative user-library-read user-library-modify user-read-playback-state user-modify-playback-state";
 const KEYRING: &str = "Slipcurrent Spotify";
 /// Marks cover art that belongs to Spotify and may only be kept for the session.

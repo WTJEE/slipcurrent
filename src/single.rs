@@ -79,7 +79,7 @@ mod win {
 }
 
 /// Whether a program is some version of Slipcurrent.
-#[cfg_attr(not(windows), expect(dead_code))]
+#[cfg(any(windows, test))]
 fn is_ours(path: &std::path::Path) -> bool {
     path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().starts_with("slipcurrent"))
 }

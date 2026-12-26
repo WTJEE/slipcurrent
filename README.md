@@ -2,7 +2,7 @@
 
 # Slipcurrent
 
-A native music player written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
+A native music player for Windows and Mac, written in Rust with [GPUI](https://www.gpui.rs). Dark, quiet, and careful with your sound. No browser inside.
 
 ![Slipcurrent playing a song: Home, the full player with lyrics and the Sound page](docs/demo.webp)
 
@@ -13,6 +13,13 @@ A native music player written in Rust with [GPUI](https://www.gpui.rs). Dark, qu
 | The full player, with synced lyrics | Equalizer and spatial audio |
 | --- | --- |
 | ![The full player](docs/player.png) | ![The Sound page](docs/sound.png) |
+
+## Get it
+
+Download the newest version from [Releases](https://github.com/WTJEE/slipcurrent/releases/latest).
+
+- **Windows 10 or 11**: unpack the `.zip` and start `Slipcurrent.exe`. If Windows warns about an unknown publisher, choose **More info**, then **Run anyway**.
+- **Mac with macOS 12 or newer**, Apple or Intel chip: open the `.dmg` and drag Slipcurrent into Applications. It isn't signed with a paid Apple account, so macOS refuses the first start. Open **System Settings → Privacy & Security**, scroll down and press **Open Anyway**.
 
 ## Where the music comes from
 
@@ -26,7 +33,7 @@ Audius only has MP3, so it's hidden until you turn it on in Settings.
 
 ### Connecting Spotify
 
-You need Spotify Premium. Spotify lets each app serve only a few people, so everyone brings their own Client ID.
+You need Spotify Premium. On a Mac you also need an Apple chip and macOS 13 or newer, because Spotify makes no player for Intel Macs. Two things come from Spotify's site, once: a Client ID for your playlists and search, because Spotify limits a private app to its owner and five others, and a Soloist key for the sound, which Spotify asks everyone to make for themselves.
 
 1. Open **Spotify** in Slipcurrent and press the button that opens the [Spotify dashboard](https://developer.spotify.com/dashboard). Create an app there, choose **Web API** and paste the redirect URI, which Slipcurrent has already copied for you (`http://127.0.0.1:8898/callback`).
 2. Copy the **Client ID**, come back and press **Paste and connect**. The Client Secret is never needed.
@@ -43,7 +50,7 @@ To share a build with friends, set `SLIPCURRENT_SPOTIFY_ID` to your Client ID wh
 
 ## Sound
 
-- **WASAPI exclusive mode** bypasses the Windows mixer and sets your DAC to the song's own sample rate.
+- **Exclusive mode** (WASAPI on Windows, CoreAudio on a Mac) bypasses the system's mixer and sets your DAC to the song's own sample rate.
 - **Bit-perfect output** when the device accepts the file's format, volume is at 100% and effects are off. The player bar tells you whether you're getting it, and the Sound page shows every step on the way out.
 - **Gapless playback** between songs, or a crossfade of 3, 6 or 12 seconds. Albums always stay gapless.
 - **Headphone correction**: load a parametric EQ file for your model from [AutoEq](https://autoeq.app).
@@ -63,6 +70,8 @@ Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics 
 
 Michelangelo's David, made of 110,000 points of light, sways on the Home page and trembles with the bass. Waves of the same points fill the player bar. In the full player a ring of light surrounds the cover, and strands of light wind around it towards the line being sung. They are blue, or take the colours of the cover if you choose so in Settings. They rest when the music does, and you can turn them off in Settings.
 
+On a Mac, use ⌘ instead of Ctrl.
+
 | Key | Action |
 | --- | --- |
 | Space | Play or pause |
@@ -74,15 +83,17 @@ Michelangelo's David, made of 110,000 points of light, sways on the Home page an
 
 ## Build it
 
-You need Rust (`rust-toolchain.toml` picks the version) and the Visual Studio Build Tools with the C++ workload.
+You need Rust (`rust-toolchain.toml` picks the version) and, on Windows, the Visual Studio Build Tools with the C++ workload. On a Mac the Xcode Command Line Tools are enough.
 
 ```powershell
 cargo run --release
 ```
 
-If the linker says a path is too long, set `CARGO_TARGET_DIR` to something short, such as `C:\t`.
+If the linker on Windows says a path is too long, set `CARGO_TARGET_DIR` to something short, such as `C:\t`.
 
 Run the tests with `cargo test --release`. Add `-- --include-ignored` to include the ones that need a network connection and audio hardware.
+
+`tools/mac/bundle.sh` turns a Mac build into an app and a disk image. GitHub Actions tests and builds every push for both systems. When a push to `main` raises the version in `Cargo.toml`, it also publishes a release.
 
 ## Credits
 
