@@ -7,6 +7,7 @@ mod library;
 mod model;
 mod net;
 mod paths;
+mod sight;
 mod single;
 mod soloist;
 mod sources;

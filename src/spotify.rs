@@ -62,19 +62,35 @@ fn other<T>(s: impl Into<String>) -> Res<T> {
     Err(Fault::Other(s.into()))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// An artist as songs and albums name them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Who {
+    pub name: String,
+    /// Empty if Spotify didn't tell.
+    pub uri: String,
+}
+
+/// The names in one line.
+pub fn names(who: &[Who]) -> String {
+    who.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Song {
     pub uri: String,
     /// Page of the song on Spotify.
     pub url: String,
     pub title: String,
     pub artist: String,
+    pub by: Vec<Who>,
     pub album: String,
+    /// Empty if Spotify didn't tell.
+    pub album_uri: String,
     pub cover: Option<String>,
     pub secs: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct List {
     /// Empty for the user's liked songs.
     pub id: String,
@@ -82,8 +98,23 @@ pub struct List {
     pub url: String,
     pub title: String,
     pub owner: String,
+    /// Whose album this is.
+    pub by: Vec<Who>,
+    pub year: String,
+    /// Album, single, EP or compilation.
+    pub sort: &'static str,
     pub cover: Option<String>,
     pub total: u32,
+}
+
+/// What a search came up with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub songs: Vec<Song>,
+    pub artists: Vec<List>,
+    pub albums: Vec<List>,
+    /// Whether there is more of each: songs, artists, albums.
+    pub more: [bool; 3],
 }
 
 /// What the account has saved.
@@ -107,15 +138,27 @@ impl List {
     }
 
     pub fn liked() -> Self {
-        Self {
-            id: String::new(),
-            uri: String::new(),
-            url: "https://open.spotify.com/collection/tracks".into(),
-            title: "Liked songs".into(),
-            owner: String::new(),
-            cover: None,
-            total: 0,
-        }
+        Self { url: "https://open.spotify.com/collection/tracks".into(), title: "Liked songs".into(), ..Default::default() }
+    }
+
+    /// The page of an artist or album, as far as its name and address tell. Spotify fills in the rest.
+    fn of(uri: &str, title: &str) -> Option<Self> {
+        let (kind, id) = uri.strip_prefix("spotify:")?.split_once(':')?;
+        (matches!(kind, "artist" | "album") && !id.is_empty()).then(|| Self {
+            id: id.into(),
+            uri: uri.into(),
+            url: format!("https://open.spotify.com/{kind}/{}", enc(id)),
+            title: title.into(),
+            ..Default::default()
+        })
+    }
+
+    pub fn artist(w: &Who) -> Option<Self> {
+        Self::of(&w.uri, &w.name).filter(Self::is_artist)
+    }
+
+    pub fn album_of(s: &Song) -> Option<Self> {
+        Some(Self { cover: s.cover.clone(), ..Self::of(&s.album_uri, &s.album).filter(Self::is_album)? })
     }
 }
 
@@ -124,6 +167,8 @@ pub struct Page {
     pub songs: Vec<Song>,
     pub total: u32,
     pub next: Option<u32>,
+    /// More about the list itself, if the answer had it.
+    pub about: Option<List>,
 }
 
 /// What to start: `uris`, or `context` at the song `at`.
@@ -142,7 +187,12 @@ pub enum Event {
     SignIn(Res<Arc<Client>>),
     Home(Res<Library>),
     Songs(String, u32, Res<Page>),
-    Found(String, Res<Vec<Song>>),
+    /// Results of a search, or more of one sort: 0 songs, 1 artists, 2 albums.
+    Found(String, Option<usize>, Res<Found>),
+    /// An artist with their picture.
+    About(String, Res<List>),
+    /// An artist's albums (0) or singles (1) from this place on, and where the next part begins.
+    Releases(String, usize, u32, Res<(Vec<List>, Option<u32>)>),
     Liked(String, Res<bool>),
     /// The answer to liking a song or taking that back.
     Saved(String, Res<bool>),
@@ -460,31 +510,73 @@ impl Client {
             return self.songs_by(l, offset);
         }
         if l.is_album() {
-            let v = self.call("GET", &format!("/albums/{}/tracks?limit=50&offset={offset}", enc(&l.id)), None)?;
-            let songs = v["items"].as_array().into_iter().flatten().filter_map(song).map(|s| Song { album: l.title.clone(), cover: l.cover.clone(), ..s }).collect();
-            return Ok(Page { songs, total: v["total"].as_u64().unwrap_or(0) as u32, next: (!v["next"].is_null()).then_some(offset + 50) });
+            // The album itself brings its first songs along.
+            let (about, v) = if offset == 0 {
+                let mut v = self.call("GET", &format!("/albums/{}", enc(&l.id)), None)?;
+                (album(&v), v["tracks"].take())
+            } else {
+                (None, self.call("GET", &format!("/albums/{}/tracks?limit=50&offset={offset}", enc(&l.id)), None)?)
+            };
+            let l = about.as_ref().unwrap_or(l);
+            let items = v["items"].as_array().map_or(&[][..], |a| a);
+            // Songs of an album don't name it themselves.
+            let songs = items.iter().filter_map(song).map(|s| Song { album: l.title.clone(), album_uri: l.uri.clone(), cover: l.cover.clone(), ..s }).collect();
+            let next = (!v["next"].is_null() && !items.is_empty()).then_some(offset + items.len() as u32);
+            return Ok(Page { songs, total: v["total"].as_u64().unwrap_or(0) as u32, next, about });
         }
         let (path, step) = if l.id.is_empty() { ("/me/tracks".to_string(), 50) } else { (format!("/playlists/{}/items", enc(&l.id)), 100) };
         let v = self.call("GET", &format!("{path}?limit={step}&offset={offset}"), None)?;
         let songs = v["items"].as_array().into_iter().flatten().filter_map(|i| song(&i["item"]).or_else(|| song(&i["track"]))).collect();
-        Ok(Page { songs, total: v["total"].as_u64().unwrap_or(0) as u32, next: (!v["next"].is_null()).then_some(offset + step) })
+        Ok(Page { songs, total: v["total"].as_u64().unwrap_or(0) as u32, next: (!v["next"].is_null()).then_some(offset + step), about: None })
     }
 
     fn songs_by(&self, l: &List, offset: u32) -> Res<Page> {
         let q = format!("artist:\"{}\"", l.title.replace('"', " "));
-        let v = self.call("GET", &format!("/search?type=track&limit=10&offset={offset}&q={}", enc(&q)), None)?;
-        let v = &v["tracks"];
         let theirs = |t: &&Value| t["artists"].as_array().is_some_and(|a| a.iter().any(|a| a["uri"].as_str() == Some(&l.uri)));
-        let songs = v["items"].as_array().into_iter().flatten().filter(theirs).filter_map(song).collect();
+        let (mut songs, mut at) = (vec![], offset);
+        // Namesakes can fill a whole answer, so a few more are asked for if it held little.
+        for _ in 0..3 {
+            let v = self.call("GET", &format!("/search?type=track&limit=10&offset={at}&q={}", enc(&q)), None)?;
+            let v = &v["tracks"];
+            songs.extend(v["items"].as_array().into_iter().flatten().filter(theirs).filter_map(song));
+            at += 10;
+            if v["next"].is_null() || at >= 100 {
+                return Ok(Page { songs, total: 0, next: None, about: None });
+            }
+            if songs.len() >= 5 {
+                break;
+            }
+        }
         // The total also counts namesakes, so it isn't shown.
-        Ok(Page { songs, total: 0, next: (!v["next"].is_null() && offset < 40).then_some(offset + 10) })
+        Ok(Page { songs, total: 0, next: Some(at), about: None })
     }
 
-    pub fn search(&self, q: &str) -> Res<Vec<Song>> {
-        // Ten is the most one request may ask for.
+    pub fn about(&self, artist_id: &str) -> Res<List> {
+        artist(&self.call("GET", &format!("/artists/{}", enc(artist_id)), None)?).ok_or(Fault::Other("Spotify doesn't know this artist".into()))
+    }
+
+    /// Albums of an artist, or their singles and EPs, newest first.
+    pub fn releases(&self, artist_id: &str, singles: bool, offset: u32) -> Res<(Vec<List>, Option<u32>)> {
+        let kind = if singles { "single" } else { "album,compilation" };
+        let v = self.call("GET", &format!("/artists/{}/albums?include_groups={kind}&limit=10&offset={offset}", enc(artist_id)), None)?;
+        let all = v["items"].as_array().into_iter().flatten().filter_map(album).collect();
+        Ok((all, (!v["next"].is_null()).then_some(offset + 10)))
+    }
+
+    /// Everything that matches, or from `offset` on only songs (0), artists (1) or albums (2).
+    pub fn search(&self, q: &str, only: Option<usize>, offset: u32) -> Res<Found> {
+        const KINDS: [&str; 3] = ["track", "artist", "album"];
         let q: String = q.chars().take(240).collect();
-        let v = self.call("GET", &format!("/search?type=track&limit=10&q={}", enc(&q)), None)?;
-        Ok(v["tracks"]["items"].as_array().into_iter().flatten().filter_map(song).collect())
+        let kind = only.map_or(KINDS.join(","), |k| KINDS[k].into());
+        // Ten of each is the most one request may ask for.
+        let v = self.call("GET", &format!("/search?type={kind}&limit=10&offset={offset}&q={}", enc(&q)), None)?;
+        let items = |k: &str| v[k]["items"].as_array().cloned().unwrap_or_default();
+        Ok(Found {
+            songs: items("tracks").iter().filter_map(song).collect(),
+            artists: items("artists").iter().filter_map(artist).collect(),
+            albums: items("albums").iter().filter_map(album).collect(),
+            more: ["tracks", "artists", "albums"].map(|k| v[k]["next"].is_string()),
+        })
     }
 
     pub fn song(&self, id: &str) -> Res<Song> {
@@ -574,17 +666,23 @@ fn page_url(v: &Value) -> String {
     text(&v["external_urls"]["spotify"]).filter(|u| u.starts_with("https://open.spotify.com/")).unwrap_or_else(|| "https://open.spotify.com".into())
 }
 
+fn who(v: &Value) -> Vec<Who> {
+    v.as_array().into_iter().flatten().filter_map(|a| Some(Who { name: text(&a["name"])?, uri: text(&a["uri"]).unwrap_or_default() })).collect()
+}
+
 fn song(v: &Value) -> Option<Song> {
     if v["type"].as_str() != Some("track") || v["is_local"].as_bool() == Some(true) {
         return None;
     }
-    let artist = v["artists"].as_array()?.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
+    let by = who(&v["artists"]);
     Some(Song {
         uri: text(&v["uri"]).filter(|u| u.starts_with("spotify:track:"))?,
         url: page_url(v),
         title: text(&v["name"])?,
-        artist,
+        artist: names(&by),
+        by,
         album: text(&v["album"]["name"]).unwrap_or_default(),
+        album_uri: text(&v["album"]["uri"]).unwrap_or_default(),
         cover: picture(&v["album"]["images"]),
         secs: v["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0,
     })
@@ -599,19 +697,30 @@ fn list(v: &Value) -> Option<List> {
         owner: text(&v["owner"]["display_name"]).unwrap_or_default(),
         cover: picture(&v["images"]),
         total: v["items"]["total"].as_u64().or(v["tracks"]["total"].as_u64()).unwrap_or(0) as u32,
+        ..Default::default()
     })
 }
 
 fn album(v: &Value) -> Option<List> {
-    let by = v["artists"].as_array()?.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
+    let by = who(&v["artists"]);
+    let total = v["total_tracks"].as_u64().unwrap_or(0) as u32;
     Some(List {
         id: text(&v["id"])?,
         uri: text(&v["uri"]).filter(|u| u.starts_with("spotify:album:"))?,
         url: page_url(v),
         title: text(&v["name"])?,
-        owner: by,
+        owner: names(&by),
+        by,
+        year: v["release_date"].as_str().and_then(|d| d.get(..4)).filter(|y| *y != "0000").unwrap_or_default().into(),
+        sort: match v["album_type"].as_str() {
+            // Spotify files short records under singles.
+            Some("single") if total > 3 => "EP",
+            Some("single") => "Single",
+            Some("compilation") => "Compilation",
+            _ => "Album",
+        },
         cover: picture(&v["images"]),
-        total: v["total_tracks"].as_u64().unwrap_or(0) as u32,
+        total,
     })
 }
 
@@ -621,9 +730,8 @@ fn artist(v: &Value) -> Option<List> {
         uri: text(&v["uri"]).filter(|u| u.starts_with("spotify:artist:"))?,
         url: page_url(v),
         title: text(&v["name"])?,
-        owner: String::new(),
-        cover: None,
-        total: 0,
+        cover: picture(&v["images"]),
+        ..Default::default()
     })
 }
 
@@ -747,7 +855,7 @@ mod tests {
     #[test]
     fn withdrawn_access_signs_out() {
         let (url, h) = server(vec![("401 Unauthorized", "", "{}"), ("400 Bad Request", "", r#"{"error":"invalid_grant"}"#)]);
-        assert_eq!(client(&url, true).search("x"), Err(Fault::SignedOut));
+        assert_eq!(client(&url, true).search("x", None, 0), Err(Fault::SignedOut));
         h.join().unwrap();
     }
 
@@ -755,16 +863,16 @@ mod tests {
     fn used_up_quota_stops_further_requests() {
         let (url, h) = server(vec![("429 Too Many Requests", "Retry-After: 7200\r\n", r#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#)]);
         let c = client(&url, true);
-        assert!(c.search("x").unwrap_err().to_string().contains("2 h"));
+        assert!(c.search("x", None, 0).unwrap_err().to_string().contains("2 h"));
         h.join().unwrap();
         // The server is gone: this can only pass if nothing is sent.
-        assert!(c.search("y").unwrap_err().to_string().contains("limit"));
+        assert!(c.search("y", None, 0).unwrap_err().to_string().contains("limit"));
     }
 
     #[test]
     fn short_rate_limits_are_waited_out() {
         let (url, h) = server(vec![("429 Too Many Requests", "Retry-After: 0\r\n", "{}"), ("200 OK", "", r#"{"tracks":{"items":[]}}"#)]);
-        assert_eq!(client(&url, true).search("x"), Ok(vec![]));
+        assert_eq!(client(&url, true).search("x", None, 0), Ok(Found::default()));
         h.join().unwrap();
     }
 
@@ -794,8 +902,12 @@ mod tests {
             ("/me/playlists?", r#"{"next":null,"items":[{"id":"p","uri":"spotify:playlist:p","name":"P","owner":{"display_name":"Me"},"items":{"total":3}}]}"#),
             ("/me/albums?", r#"{"next":null,"items":[{"album":{"id":"a","uri":"spotify:album:a","name":"A","total_tracks":9,"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"}]}}]}"#),
             ("/me/tracks?", r#"{"total":812,"items":[{"track":{"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"},{"id":"2","uri":"spotify:artist:2","name":"Ada"}]}}]}"#),
-            ("/albums/a/tracks?", r#"{"total":1,"next":null,"items":[{"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed"}],"duration_ms":1000}]}"#),
-            ("/search?", r#"{"tracks":{"next":"x","items":[
+            ("/albums/a ", r#"{"id":"a","uri":"spotify:album:a","name":"A","album_type":"album","release_date":"2019-04","total_tracks":51,"artists":[{"id":"1","uri":"spotify:artist:1","name":"Zed"}],
+                "tracks":{"total":51,"next":"x","items":[{"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed"}],"duration_ms":1000}]}}"#),
+            ("/albums/a/tracks?limit=50&offset=1 ", r#"{"total":51,"next":null,"items":[{"type":"track","uri":"spotify:track:2","name":"Two","artists":[{"name":"Zed"}]}]}"#),
+            ("/search?type=track&limit=10&offset=10&", r#"{"tracks":{"next":null,"items":[
+                {"type":"track","uri":"spotify:track:3","name":"Three","artists":[{"name":"Guest","uri":"spotify:artist:2"},{"name":"Zed","uri":"spotify:artist:1"}]}]}}"#),
+            ("/search?type=track&limit=10&offset=0&", r#"{"tracks":{"next":"x","items":[
                 {"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed","uri":"spotify:artist:1"}]},
                 {"type":"track","uri":"spotify:track:2","name":"Two","artists":[{"name":"Zed","uri":"spotify:artist:other"}]}]}}"#),
         ]);
@@ -803,10 +915,55 @@ mod tests {
         let l = c.home().unwrap();
         assert_eq!((l.name.as_str(), l.lists.len(), l.albums[0].total, l.liked), ("Me", 1, 9, 812));
         assert_eq!(l.artists.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["Ada", "Zed"]);
-        // Songs of an album don't name it themselves.
-        assert_eq!(c.songs(&l.albums[0], 0).unwrap().songs[0].album, "A");
+        // Known only by its address, an album still gets its name, year and artist.
+        let bare = List::of("spotify:album:a", "").unwrap();
+        let a = c.songs(&bare, 0).unwrap();
+        assert_eq!((a.songs[0].album.as_str(), a.songs[0].album_uri.as_str(), a.next), ("A", "spotify:album:a", Some(1)));
+        let about = a.about.unwrap();
+        assert_eq!((about.year.as_str(), about.sort, about.by[0].uri.as_str()), ("2019", "Album", "spotify:artist:1"));
+        assert_eq!(c.songs(&about, 1).unwrap().songs[0].album, "A");
+        // Songs of namesakes are left out, and the next answer makes up for them.
         let by = c.songs(&l.artists[1], 0).unwrap();
-        assert_eq!((by.songs.len(), by.next), (1, Some(10)));
+        assert_eq!((by.songs.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), by.next), (vec!["One", "Three"], None));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn search_finds_songs_artists_and_albums() {
+        let (url, h) = server(vec![
+            ("200 OK", "", r#"{"tracks":{"next":null,"items":[{"type":"track","uri":"spotify:track:1","name":"One","artists":[{"name":"Zed","uri":"spotify:artist:1"},{"name":"Ada","uri":"spotify:artist:2"}],"album":{"name":"A","uri":"spotify:album:a"}}]},
+                "artists":{"next":null,"items":[{"id":"1","uri":"spotify:artist:1","name":"Zed","images":[{"url":"https://i/z","width":320}]},null]},
+                "albums":{"next":"more","items":[{"id":"e","uri":"spotify:album:e","name":"E","album_type":"single","total_tracks":5,"release_date":"2021","artists":[{"name":"Zed","uri":"spotify:artist:1"}]}]}}"#),
+            ("200 OK", "", r#"{"albums":{"next":null,"items":[]}}"#),
+        ]);
+        let c = client(&url, true);
+        let f = c.search("zed & co", None, 0).unwrap();
+        assert_eq!((f.songs.len(), f.artists.len(), f.albums.len(), f.more), (1, 1, 1, [false, false, true]));
+        assert_eq!((f.albums[0].sort, f.albums[0].year.as_str(), f.albums[0].owner.as_str()), ("EP", "2021", "Zed"));
+        assert_eq!(f.artists[0].cover.as_deref(), Some("spotify-cover:https://i/z"));
+        // Every name and the album lead to their own page.
+        let to: Vec<_> = f.songs[0].by.iter().filter_map(List::artist).map(|l| l.id).collect();
+        assert_eq!((to, List::album_of(&f.songs[0]).unwrap().id), (vec!["1".to_string(), "2".into()], "a".into()));
+        assert_eq!(List::artist(&Who { name: "Local".into(), uri: String::new() }), None);
+        assert_eq!(c.search("zed & co", Some(2), 10), Ok(Found::default()));
+        let asked = h.join().unwrap();
+        assert!(asked[0].starts_with("GET /search?type=track,artist,album&limit=10&offset=0&q=zed%20%26%20co "), "{}", asked[0]);
+        assert!(asked[1].starts_with("GET /search?type=album&limit=10&offset=10&"));
+    }
+
+    #[test]
+    fn an_artist_has_a_picture_albums_and_singles() {
+        let (url, h) = by_path(vec![
+            ("/artists/1 ", r#"{"id":"1","uri":"spotify:artist:1","name":"Zed","images":[{"url":"https://i/z","width":320}]}"#),
+            ("/artists/1/albums?include_groups=album,compilation&limit=10&offset=0 ", r#"{"next":"x","items":[{"id":"a","uri":"spotify:album:a","name":"A","album_type":"album","total_tracks":9,"artists":[]}]}"#),
+            ("/artists/1/albums?include_groups=single&limit=10&offset=10 ", r#"{"next":null,"items":[{"id":"s","uri":"spotify:album:s","name":"S","album_type":"single","total_tracks":1,"artists":[]}]}"#),
+        ]);
+        let c = client(&url, true);
+        assert_eq!(c.about("1").unwrap().cover.as_deref(), Some("spotify-cover:https://i/z"));
+        let (albums, next) = c.releases("1", false, 0).unwrap();
+        assert_eq!((albums[0].sort, next), ("Album", Some(10)));
+        let (singles, next) = c.releases("1", true, 10).unwrap();
+        assert_eq!((singles[0].sort, next), ("Single", None));
         h.join().unwrap();
     }
 

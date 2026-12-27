@@ -165,21 +165,41 @@ fn ink_of(tones: &Tones) -> Vec<u32> {
         .collect()
 }
 
+/// So many threads help with a picture. More of them mostly wait for each other.
+const HANDS: usize = 3;
+
+fn hands() -> &'static rayon::ThreadPool {
+    static HELP: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    HELP.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(HANDS).thread_name(|i| format!("waves {i}")).build().expect("threads"))
+}
+
 /// Turns the plane into a picture and clears it for the next one.
 fn develop(plane: &mut [u16], (w, h): (usize, usize), ink: &[u32]) -> Arc<RenderImage> {
     let mut px = vec![0u8; w * h * 4];
-    let part = w * 48;
-    px.par_chunks_mut(part * 4).zip(plane.par_chunks_mut(part)).for_each(|(out, plane)| {
-        for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(plane.iter_mut()) {
-            if *v > 0 {
-                // Brightness becomes how much the point covers of what lies behind it.
-                let level = (*v as usize).min(LEVELS - 1);
-                *o = ink[level.max(LEVELS * 3 / 5)].to_le_bytes();
-                o[3] = (level * 5 / 8).min(255) as u8;
-                *v = 0;
+    let lines = |(out, plane): (&mut [u8], &mut [u16])| {
+        // Most of a picture is empty, and that is seen for sixteen points at once.
+        for (out, plane) in out.chunks_mut(64).zip(plane.chunks_mut(16)) {
+            if plane.iter().fold(0, |all, v| all | v) == 0 {
+                continue;
+            }
+            for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(plane) {
+                if *v > 0 {
+                    // Brightness becomes how much the point covers of what lies behind it.
+                    let level = (*v as usize).min(LEVELS - 1);
+                    *o = ink[level.max(LEVELS * 3 / 5)].to_le_bytes();
+                    o[3] = (level * 5 / 8).min(255) as u8;
+                    *v = 0;
+                }
             }
         }
-    });
+    };
+    // To wake others costs more than a small picture does.
+    if w * h < 400_000 {
+        lines((&mut px, plane));
+    } else {
+        let part = w * h.div_ceil(HANDS).max(1);
+        hands().install(|| px.par_chunks_mut(part * 4).zip(plane.par_chunks_mut(part)).for_each(lines));
+    }
     to_image(w as u32, h as u32, px)
 }
 
@@ -384,10 +404,15 @@ impl Waves {
         // Waves of light and height, each a sum of an angle across and one into the distance.
         let kinds: [(f32, f32, f32, f32); 4] = [(0.85, 0.55, 0.32, 0.50), (1.55, -0.95, -0.46, 0.27), (0.42, 1.75, 0.55, 0.20), (3.1, 1.3, -0.85, 0.07)];
         let wide = 5.2 * (w / h / 3.0).max(0.7);
-        let across: Vec<[(f32, f32); 4]> = (0..COLS).map(|c| {
-            let x = (c as f32 / (COLS - 1) as f32 * 2.0 - 1.0) * wide;
-            kinds.map(|(a, _, _, _)| (a * x).sin_cos())
-        }).collect();
+        // Everything of one column, side by side, so that the processor takes several at once.
+        let mut across = [([0f32; COLS], [0f32; COLS]); 4];
+        let mut along = [0f32; COLS];
+        for c in 0..COLS {
+            along[c] = c as f32 / (COLS - 1) as f32 * 2.0 - 1.0;
+            for (waves, kind) in across.iter_mut().zip(kinds) {
+                (waves.0[c], waves.1[c]) = (kind.0 * (along[c] * wide)).sin_cos();
+            }
+        }
         // With a horizon in the middle, near rows fall off the lower edge.
         let horizon = h * if stage { 0.26 } else { 0.52 } + self.lean.1[1] * 5.0 * k;
         let turn = self.lean.1[0] * 14.0 * k;
@@ -402,24 +427,39 @@ impl Waves {
             let into: [(f32, f32); 4] = kinds.map(|(_, b, speed, _)| (b * z * 1.6 + t * speed).sin_cos());
             let persp = 1.0 / z;
             let far = smooth((1.0 - d) / 0.22);
-            for (c, x) in across.iter().enumerate() {
-                let (mut y, mut slope) = (0.0, 0.0);
-                for i in 0..4 {
-                    let ((sa, ca), (sb, cb), a) = (x[i], into[i], kinds[i].3);
-                    y += a * (sa * cb + ca * sb);
-                    slope += a * kinds[i].0 * (ca * cb - sa * sb);
+            let (mut ys, mut slopes) = ([0f32; COLS], [0f32; COLS]);
+            for i in 0..4 {
+                let ((sa, ca), (sb, cb), a, steep) = (&across[i], into[i], kinds[i].3, kinds[i].3 * kinds[i].0);
+                for c in 0..COLS {
+                    ys[c] += a * (sa[c] * cb + ca[c] * sb);
+                    slopes[c] += steep * (ca[c] * cb - sa[c] * sb);
                 }
-                let u = c as f32 / (COLS - 1) as f32 * 2.0 - 1.0;
-                let sx = w * 0.5 + u * wide * persp * h * 0.92 + turn * persp;
+            }
+            let (mut xs, mut lums) = ([0f32; COLS], [0f32; COLS]);
+            for c in 0..COLS {
+                let (y, slope) = (ys[c], slopes[c]);
+                let sx = w * 0.5 + along[c] * wide * persp * h * 0.92 + turn * persp;
                 let sy = horizon + (0.56 - y * 0.62 * strong) * persp * h * 0.78;
                 let v = sy / h;
                 // Crests and the slopes turned to the light shine, valleys sink into black.
                 let crest = smooth((y + 0.55) * 0.75);
                 let side = smooth(0.5 + slope * 0.75);
                 let near = 1.0 - smooth((v - 0.62) / 0.38);
-                let lum = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near * if stage { (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10)) } else { (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) * aside(sx) };
-                if lum > 1.0 {
-                    add(&mut self.plane, area, sx, base + sy, lum * 1.5);
+                (xs[c], ys[c]) = (sx, sy);
+                lums[c] = light * (0.07 + 1.05 * crest * crest * (0.25 + 0.75 * side)) * far * near;
+            }
+            if stage {
+                for (lum, sx) in lums.iter_mut().zip(xs) {
+                    *lum *= (1.0 - 0.72 * smooth((0.5 - (sx / w - 0.29).abs() * 2.2) / 0.16)) * (1.0 - 0.85 * smooth((sx / w - 0.44) / 0.10));
+                }
+            } else {
+                for (lum, sx) in lums.iter_mut().zip(xs) {
+                    *lum *= (0.12 + 0.88 * smooth((sx / w - 0.24) / 0.34)) * smooth((w - sx) / (70.0 * k)) * aside(sx);
+                }
+            }
+            for c in 0..COLS {
+                if lums[c] > 1.0 {
+                    add(&mut self.plane, area, xs[c], base + ys[c], lums[c] * 1.5);
                 }
             }
         }
@@ -632,7 +672,7 @@ impl Waves {
         let count = (self.head.len() as f32 * share) as usize;
         let level = 290.0 * (1.0 + 0.35 * shake) * rise;
         let mut grains = std::mem::take(&mut self.grains);
-        self.head[..count]
+        hands().install(|| self.head[..count]
             .par_iter()
             .with_min_len(12_000)
             .map(|g| {
@@ -659,7 +699,7 @@ impl Waves {
                 let shine = (if nz > 0.0 { 1.0 } else { 0.26 }) * (0.50 + 0.50 * nz.abs().min(1.0));
                 (cx + x * p * r, cy - y * p * r, light * shine * level)
             })
-            .collect_into_vec(&mut grains);
+            .collect_into_vec(&mut grains));
 
         for (i, &(x, y, v)) in grains.iter().enumerate() {
 // Lids, pupils and lips are drawn finely, everything else softly.

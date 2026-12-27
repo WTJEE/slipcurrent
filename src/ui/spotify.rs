@@ -4,8 +4,26 @@
 
 use super::*;
 use crate::soloist::{self, Cmd, Now, Stage};
-use crate::spotify::{self, Client, Fault, List, Page, Play, Song};
+use crate::spotify::{self, Client, Fault, Found, List, Page, Play, Song, Who};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Albums or singles of an artist, as far as they are here.
+#[derive(Clone, Default)]
+struct Shelved {
+    items: Vec<List>,
+    next: Option<u32>,
+    busy: bool,
+    error: Option<String>,
+}
+
+/// What an artist's page shows besides songs.
+#[derive(Clone, Default)]
+struct Profile {
+    id: String,
+    about: Option<List>,
+    /// Albums, then singles and EPs.
+    parts: [Shelved; 2],
+}
 
 pub(in crate::ui) struct Sp {
     pub field: Entity<TextInput>,
@@ -46,17 +64,71 @@ pub(in crate::ui) struct Sp {
     warming: Option<String>,
     /// Play this list as soon as its songs are here.
     eager: Option<String>,
+    /// On the way to a song that was picked in the queue.
+    jump: Option<Jump>,
     total: u32,
     next: Option<u32>,
     more: bool,
-    found: Fetch<Vec<Song>>,
+    found: Fetch<Found>,
     asked: Option<String>,
-    recent: Recent<Vec<Song>>,
+    recent: Recent<Found>,
+    /// More of this sort of results is on its way.
+    widening: Option<usize>,
+    profile: Profile,
+    profiles: Recent<Profile>,
+    /// Pictures of artists seen so far.
+    faces: HashMap<String, String>,
     now: Option<Now>,
     now_at: Instant,
     liked: Option<(String, bool)>,
     /// Spotify is what the player bar and the keys control.
     pub front: bool,
+}
+
+/// Spotify cannot be sent to a song in its queue. Starting the list again from that song would
+/// shuffle everything once more, so the songs before it are skipped, and the order stays.
+struct Jump {
+    /// What played when it began.
+    from: Option<String>,
+    /// The songs up to the one that is wanted, and how many of them were reached.
+    path: Vec<String>,
+    at: usize,
+    since: Instant,
+    again: bool,
+    /// The last news from the way, for the case that it ends there.
+    held: Option<Now>,
+}
+
+#[derive(PartialEq, Debug)]
+enum Step {
+    OnTheWay,
+    There,
+    /// Something else plays: the person did something, or Spotify knows better.
+    Elsewhere,
+}
+
+impl Jump {
+    fn step(&mut self, uri: Option<&str>) -> Step {
+        let Some(uri) = uri else { return Step::OnTheWay };
+        match (self.at..self.path.len()).find(|i| self.path[*i] == uri) {
+            Some(i) if i + 1 == self.path.len() => Step::There,
+            Some(i) => {
+                (self.at, self.since) = (i + 1, Instant::now());
+                Step::OnTheWay
+            }
+            None if self.from.as_deref() == Some(uri) || self.path[..self.at].iter().any(|p| p == uri) => Step::OnTheWay,
+            None => Step::Elsewhere,
+        }
+    }
+}
+
+/// What to ask for to play one of these songs and then the others. With shuffle Spotify deals
+/// them itself: it gets all of them, and which one is first.
+fn play_of(songs: &[Song], from: usize, shuffle: bool) -> Play {
+    // Spotify takes a hundred at once.
+    let start = if shuffle { from.min(songs.len().saturating_sub(100)) } else { from };
+    let uris = songs[start..].iter().take(100).map(|s| s.uri.clone()).collect();
+    Play { context: None, uris, at: shuffle.then(|| songs[from].uri.clone()), position: 0.0 }
 }
 
 impl Sp {
@@ -89,12 +161,17 @@ impl Sp {
             source: None,
             warming: None,
             eager: None,
+            jump: None,
             total: 0,
             next: None,
             more: false,
             found: Fetch::Idle,
             asked: None,
             recent: Recent(vec![]),
+            widening: None,
+            profile: Default::default(),
+            profiles: Recent(vec![]),
+            faces: HashMap::new(),
             now: None,
             now_at: Instant::now(),
             liked: None,
@@ -149,14 +226,24 @@ impl Sp {
         self.connected() && !(self.stage == Stage::Ready || self.stage == Stage::Starting && set_up)
     }
 
+    /// The picture of an artist, if one has been seen.
+    pub fn face(&self, l: &List) -> Option<String> {
+        l.cover.clone().or_else(|| self.faces.get(&l.uri).cloned())
+    }
+
+    fn remember_faces(&mut self, l: &[List]) {
+        self.faces.extend(l.iter().filter_map(|a| Some((a.uri.clone(), a.cover.clone()?))));
+    }
+
     fn uri(&self) -> Option<String> {
         Some(self.now.as_ref()?.song.as_ref()?.uri.clone())
     }
 
     /// The Web API knows more about a song than the player tells.
     fn known(&self, uri: &str) -> Option<Song> {
-        let lists = [&self.songs, &self.found].into_iter().filter_map(|f| if let Fetch::Ready(l) = f { Some(l) } else { None });
-        lists.flatten().chain(&self.details).find(|s| s.uri == uri).cloned()
+        let open = if let Fetch::Ready(l) = &self.songs { &l[..] } else { &[] };
+        let found = if let Fetch::Ready(f) = &self.found { &f.songs[..] } else { &[] };
+        open.iter().chain(found).chain(&self.details).find(|s| s.uri == uri).cloned()
     }
 }
 
@@ -235,6 +322,8 @@ impl Shell {
         let position = self.sp.position();
         Some(match &self.sp.last {
             Some(p) if p.context.is_some() => Play { at: Some(uri), position, ..p.clone() },
+            // Songs that were not played yet may stand before this one.
+            Some(p) if p.uris.contains(&uri) && self.sp.modes().0 => Play { at: Some(uri), position, ..p.clone() },
             Some(p) if p.uris.contains(&uri) => Play { uris: p.uris.iter().skip_while(|u| **u != uri).cloned().collect(), position, ..p.clone() },
             _ => Play { context: None, uris: vec![uri], at: None, position },
         })
@@ -392,7 +481,10 @@ impl Shell {
                 }
                 self.sp.more = false;
                 match r {
-                    Ok(Page { songs, total, next }) => {
+                    Ok(Page { songs, total, next, about }) => {
+                        if about.is_some() {
+                            self.sp.shown = about;
+                        }
                         self.sp.total = total;
                         self.sp.next = next;
                         match &mut self.sp.songs {
@@ -404,13 +496,59 @@ impl Shell {
                     Err(e) => self.sp.songs = Fetch::Failed(e.to_string()),
                 }
             }
-            Found(q, r) => {
+            Found(q, None, r) => {
                 if let Ok(l) = &r {
                     self.sp.recent.put(&q, l.clone());
+                    self.sp.remember_faces(&l.artists);
                 }
                 if self.sp.asked.as_ref() == Some(&q) {
                     self.sp.found = r.map_or_else(|e| Fetch::Failed(e.to_string()), Fetch::Ready);
                 }
+            }
+            Found(q, Some(k), r) => {
+                self.sp.widening = None;
+                match (r, &mut self.sp.found) {
+                    (Ok(new), Fetch::Ready(l)) if self.sp.asked.as_ref() == Some(&q) => {
+                        // Spotify repeats itself now and then.
+                        l.songs.extend(new.songs);
+                        for (to, from) in [(&mut l.artists, &new.artists), (&mut l.albums, &new.albums)] {
+                            from.iter().for_each(|x| if !to.iter().any(|y| y.uri == x.uri) { to.push(x.clone()) });
+                        }
+                        l.more[k] = new.more[k];
+                        self.sp.recent.put(&q, l.clone());
+                        self.sp.remember_faces(&new.artists);
+                    }
+                    (Err(e), _) => self.sp_fault(e, cx),
+                    _ => {}
+                }
+            }
+            About(id, r) => {
+                if let Ok(l) = r {
+                    self.sp.remember_faces(std::slice::from_ref(&l));
+                    if self.sp.profile.id == id {
+                        self.sp.profile.about = Some(l);
+                        self.sp_keep_profile();
+                    }
+                }
+            }
+            Releases(id, k, from, r) => {
+                if self.sp.profile.id != id {
+                    return;
+                }
+                let part = &mut self.sp.profile.parts[k];
+                part.busy = false;
+                match r {
+                    Ok((items, next)) => {
+                        part.error = None;
+                        part.next = next;
+                        if from == 0 {
+                            part.items.clear();
+                        }
+                        items.into_iter().for_each(|x| if !part.items.iter().any(|y| y.uri == x.uri) { part.items.push(x) });
+                    }
+                    Err(e) => part.error = Some(e.to_string()),
+                }
+                self.sp_keep_profile();
             }
             Liked(uri, Ok(on)) => self.sp.liked = Some((uri, on)),
             Liked(_, Err(e)) | Saved(_, Err(e)) => self.sp_fault(e, cx),
@@ -439,7 +577,10 @@ impl Shell {
                 soloist::Event::Stage(s) => self.sp_stage(s),
                 soloist::Event::Now(n) => self.sp_now(n),
                 soloist::Event::Queue(q) => {
-                    self.sp.queue = q.into_iter().map(|s| self.sp.known(&s.uri).unwrap_or(s)).collect();
+                    let q: Vec<Song> = q.into_iter().map(|s| self.sp.known(&s.uri).unwrap_or(s)).collect();
+                    // On the way to a song the ones before it still count as waiting.
+                    let gone = self.sp.jump.as_ref().and_then(|j| j.path.last()).and_then(|t| q.iter().position(|s| s.uri == *t)).map_or(0, |i| i + 1);
+                    self.sp.queue = q.into_iter().skip(gone).collect();
                 }
                 soloist::Event::Error(e) => self.say(e),
             },
@@ -493,6 +634,13 @@ impl Shell {
 
     fn sp_now(&mut self, mut n: Now) {
         let uri = n.song.as_ref().map(|s| s.uri.clone());
+        if let Some(j) = &mut self.sp.jump {
+            if j.step(uri.as_deref()) == Step::OnTheWay {
+                j.held = Some(n);
+                return;
+            }
+            self.sp.jump = None;
+        }
         if let Some((old, since)) = &self.sp.awaiting
             && since.elapsed() < Duration::from_secs(12)
             && (uri.is_none() || uri == *old)
@@ -517,7 +665,7 @@ impl Shell {
         if let (Some(uri), Some(s)) = (&uri, &mut n.song) {
             if let Some(full) = self.sp.known(uri) {
                 *s = full;
-            } else if s.artist.is_empty()
+            } else if s.by.iter().all(|w| w.uri.is_empty())
                 && let Some(id) = uri.strip_prefix("spotify:track:").map(String::from)
             {
                 lookup = Some(id);
@@ -555,7 +703,53 @@ impl Shell {
         }
     }
 
+    /// Asks for the picture, albums and singles of an artist.
+    fn sp_profile(&mut self, l: &List) {
+        if self.sp.profile.id != l.id {
+            self.sp.profile = self.sp.profiles.get(&l.id).unwrap_or(Profile { id: l.id.clone(), ..Default::default() });
+        }
+        if self.sp.profile.about.is_none() {
+            let id = l.id.clone();
+            self.sp_ask(move |c| {
+                let r = c.about(&id);
+                spotify::Event::About(id, r)
+            });
+        }
+        for k in 0..2 {
+            let p = &self.sp.profile.parts[k];
+            if p.items.is_empty() && (p.error.is_some() || self.sp.profile.about.is_none()) {
+                self.sp_releases(k);
+            }
+        }
+    }
+
+    /// The next albums (0) or singles (1) of the artist on screen.
+    fn sp_releases(&mut self, k: usize) {
+        let id = self.sp.profile.id.clone();
+        let part = &mut self.sp.profile.parts[k];
+        if part.busy {
+            return;
+        }
+        (part.busy, part.error) = (true, None);
+        let from = part.next.unwrap_or(0);
+        self.sp_ask(move |c| {
+            let r = c.releases(&id, k == 1, from);
+            spotify::Event::Releases(id, k, from, r)
+        });
+    }
+
+    /// Keeps a finished profile, so that coming back to it costs nothing.
+    fn sp_keep_profile(&mut self) {
+        let p = &self.sp.profile;
+        if p.about.is_some() && p.parts.iter().all(|x| !x.busy && x.error.is_none()) {
+            self.sp.profiles.put(&p.id.clone(), p.clone());
+        }
+    }
+
     pub(in crate::ui) fn sp_open(&mut self, l: &List) {
+        if l.is_artist() {
+            self.sp_profile(l);
+        }
         if self.sp.open.as_ref() == Some(&l.id) && matches!(self.sp.songs, Fetch::Ready(_) | Fetch::Loading) {
             return;
         }
@@ -564,6 +758,7 @@ impl Shell {
         self.sp.more = false;
         if let Some(p) = self.sp.known.get(&l.id) {
             (self.sp.songs, self.sp.next, self.sp.total) = (Fetch::Ready(p.songs), p.next, p.total);
+            self.sp.shown = p.about.or(self.sp.shown.take());
             return;
         }
         self.sp.songs = Fetch::Loading;
@@ -637,6 +832,7 @@ impl Shell {
             return;
         }
         self.sp.asked = Some(q.clone());
+        self.sp.widening = None;
         if q.is_empty() {
             self.sp.found = Fetch::Idle;
         } else if let Some(l) = self.sp.recent.get(&q) {
@@ -646,10 +842,25 @@ impl Shell {
                 self.sp.found = Fetch::Loading;
             }
             self.sp_ask(move |c| {
-                let r = c.search(&q);
-                spotify::Event::Found(q, r)
+                let r = c.search(&q, None, 0);
+                spotify::Event::Found(q, None, r)
             });
         }
+    }
+
+    /// More songs (0), artists (1) or albums (2) for the search on screen.
+    fn sp_widen(&mut self, k: usize) {
+        let (Fetch::Ready(f), Some(q), None) = (&self.sp.found, self.sp.asked.clone(), self.sp.widening) else { return };
+        // Results come in tens, some of which can't be shown.
+        let from = [f.songs.len(), f.artists.len(), f.albums.len()][k].div_ceil(10) as u32 * 10;
+        if !f.more[k] || from >= 990 {
+            return;
+        }
+        self.sp.widening = Some(k);
+        self.sp_ask(move |c| {
+            let r = c.search(&q, Some(k), from);
+            spotify::Event::Found(q, Some(k), r)
+        });
     }
 
     /// Hands the player bar to Spotify and silences Slipcurrent.
@@ -693,6 +904,9 @@ impl Shell {
             }
         };
         self.sp.eager = None;
+        self.sp.jump = None;
+        // The new order is only known once Spotify tells it.
+        self.sp.queue.clear();
         let old = self.sp.uri();
         let (active, shuffle, repeat) = self.sp.now.as_ref().map_or((false, false, Repeat::Off), |n| (n.active, n.shuffle, n.repeat));
         self.sp_front();
@@ -712,10 +926,13 @@ impl Shell {
         let songs = if let Fetch::Ready(s) = &self.sp.songs { s.clone() } else { vec![] };
         // Spotify can't start liked songs or an artist from a chosen song.
         if l.uri.is_empty() || l.is_artist() && (from.is_some() || !songs.is_empty()) {
-            self.sp_play_songs(&songs, from.unwrap_or(0), cx);
+            let any = if self.sp.modes().0 { super::rng() % songs.len().max(1) } else { 0 };
+            self.sp_play_songs(&songs, from.unwrap_or(any), cx);
             self.sp.source = Some(l.id.clone());
             return;
         }
+        // With shuffle any song may be the first one. Picked here, it is known right away.
+        let from = from.or_else(|| (self.sp.modes().0 && !songs.is_empty()).then(|| super::rng() % songs.len()));
         let first = songs.get(from.unwrap_or(0)).cloned();
         let at = from.and(first.as_ref()).map(|s| s.uri.clone());
         self.sp_start(Play { context: Some(l.uri.clone()), uris: vec![], at, position: 0.0 }, first, cx);
@@ -729,9 +946,8 @@ impl Shell {
 
     fn sp_play_songs(&mut self, songs: &[Song], from: usize, cx: &mut Context<Self>) {
         let Some(first) = songs.get(from).cloned() else { return };
-        let uris = songs[from..].iter().take(100).map(|s| s.uri.clone()).collect();
         self.sp.source = None;
-        self.sp_start(Play { context: None, uris, at: None, position: 0.0 }, Some(first), cx);
+        self.sp_start(play_of(songs, from, self.sp.modes().0), Some(first), cx);
     }
 
     pub(in crate::ui) fn sp_toggle(&mut self, cx: &mut Context<Self>) {
@@ -801,12 +1017,52 @@ impl Shell {
     /// Plays something that is waiting in the queue, and what follows it.
     fn sp_jump(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(song) = self.sp.queue.get(ix).cloned() else { return };
+        let shuffle = self.sp.modes().0;
+        let live = self.sp.front && self.sp.stage == Stage::Ready && !self.sp.cold && self.sp.awaiting.is_none();
+        let from = self.sp.uri();
+        if live && let Some(n) = self.sp.now.as_mut().filter(|n| n.active && n.can_next) {
+            let paused = !std::mem::replace(&mut n.playing, true);
+            (n.song, n.position) = (Some(song), 0.0);
+            let path: Vec<String> = self.sp.queue.drain(..=ix).map(|s| s.uri).collect();
+            for _ in &path {
+                self.sp.send(Cmd::Next);
+            }
+            if paused {
+                self.sp.send(Cmd::Resume);
+            }
+            match &mut self.sp.jump {
+                Some(j) => { j.path.extend(path); (j.since, j.again) = (Instant::now(), false) }
+                None => self.sp.jump = Some(Jump { from, path, at: 0, since: Instant::now(), again: false, held: None }),
+            }
+            self.sp.now_at = Instant::now();
+            self.sp.liked = None;
+            self.sp_visuals();
+            return cx.notify();
+        }
         let p = match self.sp.last.clone() {
-            Some(p) if p.context.is_some() => Play { at: Some(song.uri.clone()), position: 0.0, ..p },
+            Some(p) if p.context.is_some() || shuffle && p.uris.contains(&song.uri) => Play { at: Some(song.uri.clone()), position: 0.0, ..p },
             _ => Play { context: None, uris: self.sp.queue[ix..].iter().map(|s| s.uri.clone()).collect(), at: None, position: 0.0 },
         };
         self.sp_start(p, Some(song), cx);
         cx.notify();
+    }
+
+    /// Looks after a jump that does not get on. Returns whether something changed.
+    pub(in crate::ui) fn sp_watch(&mut self) -> bool {
+        let Some(j) = self.sp.jump.as_mut().filter(|j| j.since.elapsed() > Duration::from_millis(2500)) else { return false };
+        if !j.again {
+            // Some of the steps were lost.
+            (j.again, j.since) = (true, Instant::now());
+            for _ in j.at..j.path.len() {
+                self.sp.send(Cmd::Next);
+            }
+            return false;
+        }
+        let held = self.sp.jump.take().and_then(|j| j.held);
+        if let Some(n) = held {
+            self.sp_now(n);
+        }
+        true
     }
 
     /// Colours the window after the song Spotify plays.
@@ -897,33 +1153,73 @@ impl Shell {
         let albums: Vec<List> = self.sp.lib.albums.iter().take(n).cloned().collect();
         for (title, tag, l) in [("Your albums", "sp-alb", albums), ("More playlists", "sp-more", more)] {
             if !l.is_empty() {
+                let (head, all) = Self::shelf_head(title, "sp-all-alb");
+                let head = head.when(tag == "sp-alb" && self.sp.lib.albums.len() > n, |d| d.child(all.on_click(cx.listener(|this, _, _, cx| this.go(View::SpotifyAlbums, cx)))));
                 let cards = self.sp_cards(tag, l, cx);
-                out.push(div().flex().flex_col().flex_none().gap(px(14.)).child(section(title)).child(cards).into_any_element());
+                out.push(div().flex().flex_col().flex_none().gap(px(14.)).child(head).child(cards).into_any_element());
             }
         }
         out
     }
 
-    fn sp_cards(&mut self, tag: &'static str, lists: Vec<List>, cx: &mut Cx) -> Div {
-        let w = self.fit().1;
+    fn sp_cards(&mut self, tag: impl Into<SharedString>, lists: Vec<List>, cx: &mut Cx) -> Div {
+        let (w, tag) = (self.fit().1, tag.into());
+        // On an artist's page everyone knows whose albums these are.
+        let own = matches!(&self.view, View::SpotifyList(l) if l.is_artist());
         let cards = lists
             .into_iter()
             .enumerate()
             .map(|(i, l)| {
-                let sub = if l.owner.is_empty() { songs(l.total as usize) } else { l.owner.clone() };
+                let year = |s: &str| if l.year.is_empty() { s.to_string() } else { format!("{}{}{s}", l.year, if s.is_empty() { "" } else { " · " }) };
+                let sub = match () {
+                    _ if own => div().truncate().child(year(l.sort)),
+                    _ if !l.by.is_empty() => {
+                        let names = self.names("card-by", Self::sp_by(&l.by, &l.owner), cx);
+                        div().flex().min_w_0().child(names).when(!l.year.is_empty(), |d| d.child(div().flex_none().child(format!(" · {}", l.year))))
+                    }
+                    _ if l.owner.is_empty() => div().truncate().child(songs(l.total as usize)),
+                    _ => div().truncate().child(l.owner.clone()),
+                };
                 div()
-                    .id((tag, i))
+                    .id((tag.clone(), i))
                     .w(px(w))
                     .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.86))
                     .child(art(self.cover(l.cover.as_deref()), &l.id, w, 8., true))
                     .child(div().mt(px(10.)).truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(l.title.clone()))
-                    .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
+                    .child(sub.text_size(px(12.5)).text_color(ink(SOFT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.go(View::SpotifyList(l.clone()), cx)))
             })
             .collect();
         Self::row_of(cards)
+    }
+
+    /// Names of a song's artists, each leading to their page.
+    pub(super) fn sp_by(by: &[Who], all: &str) -> Vec<(String, Option<Way>)> {
+        if by.is_empty() {
+            return vec![(all.to_string(), None)];
+        }
+        by.iter().map(|w| (w.name.clone(), List::artist(w).map(Way::Spotify))).collect()
+    }
+
+    /// Every album saved on Spotify.
+    pub(super) fn sp_albums_page(&mut self, cx: &mut Cx) -> AnyElement {
+        let n = self.sp.lib.albums.len();
+        let (cols, w) = self.fit();
+        let head = div().flex_none().child(heading("Your albums")).child(note(format!("{n} saved on Spotify")));
+        let grid = uniform_list(
+            "sp-albums",
+            n.div_ceil(cols),
+            cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+                rows.map(|r| {
+                    let part = this.sp.lib.albums.iter().skip(r * cols).take(cols).cloned().collect();
+                    div().h(px(w + 72.)).child(this.sp_cards(SharedString::from(format!("spa-{r}")), part, cx))
+                })
+                .collect::<Vec<_>>()
+            }),
+        );
+        div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(head).child(grid.flex_1().min_h_0()).into_any_element()
     }
 
     pub(super) fn sp_link_now(&self, cx: &mut Cx) -> Option<Stateful<Div>> {
@@ -996,7 +1292,7 @@ impl Shell {
             .hover(|s| s.bg(ink(0.06)))
             .child(lead(100_000 + ix.unwrap_or(0), ix.map_or(String::new(), |i| (i + 1).to_string()), ix.is_none(), playing, accent))
             .child(art(cover, &s.album, 40., 4., false))
-            .child(two_lines(s.title.clone(), s.artist.clone(), if ix.is_none() { accent } else { ink(TEXT) }))
+            .child(title_by(s.title.clone(), self.names("sq-by", Self::sp_by(&s.by, &s.artist), cx), if ix.is_none() { accent } else { ink(TEXT) }))
             .child(div().flex_none().text_size(px(12.5)).text_color(ink(SOFT)).child(clock(s.secs)))
             .on_click(cx.listener(move |this, _, _, cx| match ix {
                 Some(i) => this.sp_jump(i, cx),
@@ -1015,7 +1311,7 @@ impl Shell {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .when(rows.is_empty(), |d| d.child(div().px(px(6.)).child(note("Nothing is waiting."))))
+            .when(rows.is_empty(), |d| d.child(div().px(px(6.)).child(note(if self.sp.awaiting.is_some() { "One moment\u{2026}" } else { "Nothing is waiting." }))))
             .children(rows)
             .into_any_element()
     }
@@ -1111,27 +1407,39 @@ impl Shell {
     }
 
     pub(super) fn sp_list_page(&mut self, l: List, cx: &mut Cx) -> AnyElement {
+        // Spotify may have told more about it since it was opened.
+        let l = self.sp.shown.clone().filter(|s| s.uri == l.uri).unwrap_or(l);
+        if l.is_artist() {
+            return self.sp_artist_page(l, cx);
+        }
         let cover = self.cover(l.cover.as_deref());
         let count = if self.sp.total > 0 { songs(self.sp.total as usize) } else { String::new() };
         let kind = match () {
-            _ if l.is_artist() => "Artist",
-            _ if l.is_album() => "Album",
-            _ => "Playlist",
+            _ if !l.is_album() => "Playlist",
+            _ if l.sort.is_empty() => "Album",
+            _ => l.sort,
         };
-        let facts = [kind.to_string(), l.owner.clone(), count].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let dot = || div().flex_none().mx(px(7.)).child("·");
+        let by = if l.is_album() { Self::sp_by(&l.by, &l.owner) } else { vec![(l.owner.clone(), None)] };
+        let by = self.names("list-by", by, cx).when(l.is_album(), |d| d.text_color(ink(TEXT)).font_weight(FontWeight::MEDIUM));
+        let facts = note("")
+            .flex()
+            .min_w_0()
+            .child(div().flex_none().child(kind))
+            .when(!l.owner.is_empty(), |d| d.child(dot()).child(by))
+            .children([l.year.clone(), count].into_iter().filter(|s| !s.is_empty()).map(|s| div().flex().flex_none().child(dot()).child(s)));
         let (to_play, url) = (l.clone(), l.url.clone());
         let head = div()
             .flex()
             .flex_none()
             .items_end()
             .gap(px(22.))
-            .when(l.is_artist(), |d| d.child(monogram(&l.title, 132.)))
             .when(l.id.is_empty(), |d| {
                 d.child(mark("heart-on", 132., 20., self.accent()))
             })
             .when(l.cover.is_some(), |d| d.child(art(cover, &l.id, 132., 8., true)))
             .child(
-                div().flex_1().min_w_0().flex().flex_col().gap(px(10.)).child(div().child(heading(l.title.clone())).child(note(facts))).child(
+                div().flex_1().min_w_0().flex().flex_col().gap(px(10.)).child(div().child(heading(l.title.clone())).child(facts)).child(
                     div()
                         .flex()
                         .gap(px(8.))
@@ -1143,6 +1451,11 @@ impl Shell {
                 ),
             );
         let page = div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(head);
+        self.sp_song_list(page, l, cx)
+    }
+
+    /// All songs of a list below `page`. More come in on the way down.
+    fn sp_song_list(&mut self, page: Div, l: List, cx: &mut Cx) -> AnyElement {
         let n = match &self.sp.songs {
             Fetch::Failed(e) => return page.child(note(e.clone())).into_any_element(),
             Fetch::Ready(s) if s.is_empty() => return page.child(note("There are no songs here.")).into_any_element(),
@@ -1181,28 +1494,160 @@ impl Shell {
         .into_any_element()
     }
 
+    /// "Show all" or "Show less" at the end of a section's heading.
+    fn sp_section(&self, title: &'static str, id: &'static str, more: bool, cx: &mut Cx) -> Div {
+        let open = self.whole == Some(id);
+        div().flex().flex_none().items_center().justify_between().child(section(title)).when(more || open, |d| {
+            d.child(quiet(SharedString::from(format!("all-{id}")), if open { "Show less" } else { "Show all" }).on_click(cx.listener(move |this, _, _, cx| {
+                this.whole = if open { None } else { Some(id) };
+                cx.notify();
+            })))
+        })
+    }
+
+    /// An artist: their picture, songs, albums and singles.
+    fn sp_artist_page(&mut self, l: List, cx: &mut Cx) -> AnyElement {
+        let Profile { about, parts, .. } = if self.sp.profile.id == l.id { self.sp.profile.clone() } else { Profile::default() };
+        let l = about.unwrap_or(l);
+        let face = self.sp.face(&l);
+        let (cover, to_play, url) = (self.cover(face.as_deref()), l.clone(), l.url.clone());
+        let head = div().flex().flex_none().items_center().gap(px(24.)).child(portrait(cover, &l.title, self.portrait_size())).child(
+            div().flex_1().min_w_0().flex().flex_col().gap(px(14.)).child(div().child(note("Artist")).child(heading(l.title.clone()))).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(pill("sp-play", Some("play"), "Play", true).on_click(cx.listener(move |this, _, _, cx| {
+                        this.sp_play_list(&to_play, None, cx);
+                        cx.notify();
+                    })))
+                    .child(Self::sp_link("sp-list-open", url, cx)),
+            ),
+        );
+        if self.whole == Some("songs") {
+            let page = div().flex_1().min_h_0().flex().flex_col().gap(px(16.)).child(head).child(self.sp_section("Songs", "songs", false, cx));
+            return self.sp_song_list(page, l, cx);
+        }
+        let mut page = Self::scroll("sp-artist").child(head);
+        if self.whole.is_none() {
+            const FIRST: usize = 5;
+            let body = match &self.sp.songs {
+                Fetch::Ready(s) if s.is_empty() => None,
+                Fetch::Ready(s) => {
+                    let (few, more) = (s.iter().take(FIRST).cloned().collect::<Vec<_>>(), s.len() > FIRST || self.sp.next.is_some());
+                    let rows: Vec<_> = few
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let l = l.clone();
+                            self.sp_song_row(i, s, cx, move |this, cx| this.sp_play_list(&l, Some(i), cx))
+                        })
+                        .collect();
+                    Some((div().children(rows), more))
+                }
+                Fetch::Failed(e) => Some((div().child(note(e.clone())), false)),
+                _ => Some((div().h(px(ROW * FIRST as f32)).child(note("Loading songs…")), false)),
+            };
+            if let Some((body, more)) = body {
+                page = page.child(div().flex().flex_col().flex_none().gap(px(8.)).child(self.sp_section("Songs", "songs", more, cx)).child(body));
+            }
+        }
+        let n = self.fit().0;
+        let bare = parts.iter().all(|p| p.items.is_empty() && !p.busy && p.error.is_none());
+        for (k, (p, (title, id))) in parts.into_iter().zip([("Albums", "albums"), ("Singles and EPs", "singles")]).enumerate() {
+            if self.whole.is_some_and(|w| w != id) {
+                continue;
+            }
+            let open = self.whole == Some(id);
+            let more = p.items.len() > n || p.next.is_some();
+            let body = match (&p.error, p.items.is_empty()) {
+                (Some(e), _) => self.retry(["re-albums", "re-singles"][k], e, cx, move |s, _| s.sp_releases(k)).into_any_element(),
+                (None, true) if p.busy => self.blanks(1).into_any_element(),
+                (None, true) => continue,
+                _ => self.sp_cards(["ar-albums", "ar-singles"][k], p.items.into_iter().take(if open { usize::MAX } else { n }).collect(), cx).into_any_element(),
+            };
+            page = page.child(
+                div().flex().flex_col().flex_none().gap(px(14.)).child(self.sp_section(title, id, more, cx)).child(body).when(open && p.next.is_some(), |d| {
+                    d.child(div().mt(px(8.)).flex().child(self.sp_show_more(p.busy, cx, move |s| s.sp_releases(k))))
+                }),
+            );
+        }
+        if bare && matches!(&self.sp.songs, Fetch::Ready(s) if s.is_empty()) {
+            page = page.child(note("Spotify has nothing by this artist."));
+        }
+        page.into_any_element()
+    }
+
+    fn sp_show_more(&self, busy: bool, cx: &mut Cx, f: impl Fn(&mut Shell) + 'static) -> Stateful<Div> {
+        pill("sp-wider", None, if busy { "Loading…" } else { "Show more" }, false).on_click(cx.listener(move |this, _, _, cx| {
+            f(this);
+            cx.notify();
+        }))
+    }
+
     pub(super) fn sp_results(&mut self, cx: &mut Cx) -> AnyElement {
-        let list = match &self.sp.found {
-            Fetch::Ready(l) if l.is_empty() => return note("No results on Spotify.").into_any_element(),
-            Fetch::Ready(l) => l.clone(),
+        let found = match &self.sp.found {
+            Fetch::Ready(f) => f.clone(),
             Fetch::Failed(e) => return self.retry("re-sps", &e.clone(), cx, |s, cx| s.run_search(cx)).into_any_element(),
             Fetch::Loading => return note("Searching Spotify…").into_any_element(),
             Fetch::Idle => return note("Start typing to search Spotify.").into_any_element(),
         };
-        let rows: Vec<_> = list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let all = list.clone();
-                self.sp_song_row(i, s, cx, move |this, cx| this.sp_play_songs(&all, i, cx))
+        let (kind, n) = (self.kind, self.fit().0);
+        let Found { songs: list, artists, albums, more } = found;
+        let nothing = [list.is_empty() && artists.is_empty() && albums.is_empty(), list.is_empty(), artists.is_empty(), albums.is_empty()][kind.min(3)];
+        let head = |title: &'static str, to: usize, more: bool, cx: &mut Cx| {
+            div().flex().flex_none().items_center().justify_between().child(section(title)).when(kind == 0 && more, |d| {
+                d.child(quiet(("sp-kind", to), "Show all").on_click(cx.listener(move |this, _, _, cx| {
+                    this.kind = to;
+                    cx.notify();
+                })))
             })
-            .collect();
+        };
+        let block = || div().flex().flex_col().flex_none().gap(px(14.));
+        // Each choice scrolls on its own.
+        let mut page = Self::scroll(["sp-found", "sp-found-songs", "sp-found-artists", "sp-found-albums"][kind.min(3)]);
+        if nothing {
+            page = page.child(note("No results on Spotify."));
+        }
+        if matches!(kind, 0 | 2) && !artists.is_empty() {
+            let n = self.fit_faces().0;
+            let more = artists.len() > n || more[1];
+            let faces = artists
+                .into_iter()
+                .take(if kind == 0 { n } else { usize::MAX })
+                .enumerate()
+                .map(|(i, a)| self.face(("sp-face", i), a.cover.clone().as_deref(), &a.title.clone(), "Artist", View::SpotifyList(a), cx))
+                .collect();
+            page = page.child(block().child(head("Artists", 2, more, cx)).child(Self::row_of(faces)));
+        }
+        if matches!(kind, 0 | 1) && !list.is_empty() {
+            const FIRST: usize = 4;
+            let rows: Vec<_> = list
+                .iter()
+                .take(if kind == 0 { FIRST } else { usize::MAX })
+                .enumerate()
+                .map(|(i, s)| {
+                    let all = list.clone();
+                    self.sp_song_row(i, s, cx, move |this, cx| this.sp_play_songs(&all, i, cx))
+                })
+                .collect();
+            page = page.child(block().gap(px(8.)).child(head("Songs", 1, list.len() > FIRST || more[0], cx)).child(div().children(rows)));
+        }
+        if matches!(kind, 0 | 3) && !albums.is_empty() {
+            let more = albums.len() > n || more[2];
+            let cards = self.sp_cards("sp-found-al", albums.into_iter().take(if kind == 0 { n } else { usize::MAX }).collect(), cx);
+            page = page.child(block().child(head("Albums", 3, more, cx)).child(cards));
+        }
         let q = self.sp.asked.clone().unwrap_or_default();
-        Self::scroll("sp-found")
-            .gap(px(0.))
-            .children(rows)
-            .child(div().mt(px(14.)).flex().child(Self::sp_link("sp-found-open", format!("https://open.spotify.com/search/{}", net::enc(&q)), cx)))
-            .into_any_element()
+        page.child(
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(8.))
+                .when(kind > 0 && more[kind.min(3) - 1], |d| d.child(self.sp_show_more(self.sp.widening.is_some(), cx, move |s| s.sp_widen(kind - 1))))
+                .child(Self::sp_link("sp-found-open", format!("https://open.spotify.com/search/{}", net::enc(&q)), cx)),
+        )
+        .into_any_element()
     }
 
     fn sp_song_row(&mut self, ix: usize, s: &Song, cx: &mut Cx, play: impl Fn(&mut Shell, &mut Cx) + 'static) -> AnyElement {
@@ -1210,6 +1655,8 @@ impl Shell {
         let cover = self.cover(s.cover.as_deref());
         let color = if now { self.accent() } else { ink(TEXT) };
         let in_album = matches!(&self.view, View::SpotifyList(l) if l.is_album());
+        let by = self.names("ss-by", Self::sp_by(&s.by, &s.artist), cx);
+        let on = self.names("ss-on", vec![(s.album.clone(), List::album_of(s).map(Way::Spotify))], cx);
         div()
             .id(("sp-song", ix))
             .group("row")
@@ -1227,8 +1674,8 @@ impl Shell {
             .hover(|s| s.bg(ink(0.05)))
             .child(lead(ix, (ix + 1).to_string(), now, self.sp_playing(), self.accent()))
             .child(art(cover, &s.album, 42., 4., false))
-            .child(two_lines(s.title.clone(), s.artist.clone(), color))
-            .when(self.page_w > 640.0 && !in_album, |d| d.child(div().w(relative(0.26)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(s.album.clone())))
+            .child(title_by(s.title.clone(), by, color))
+            .when(self.page_w > 640.0 && !in_album, |d| d.child(div().w(relative(0.26)).min_w_0().text_size(px(13.)).text_color(ink(SOFT)).child(on)))
             .child(div().w(px(46.)).flex_none().flex().justify_end().text_size(px(13.)).text_color(ink(SOFT)).child(clock(s.secs)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if now { this.sp_toggle(cx) } else { play(this, cx) }
@@ -1237,4 +1684,42 @@ impl Shell {
             .into_any_element()
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn songs(n: usize) -> Vec<Song> {
+        (0..n).map(|i| Song { uri: i.to_string(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn a_jump_goes_through_the_queue_and_ends_at_its_song() {
+        let jump = |path: &[&str]| Jump { from: Some("a".into()), path: path.iter().map(|s| s.to_string()).collect(), at: 0, since: Instant::now(), again: false, held: None };
+        let mut j = jump(&["b", "c", "d"]);
+        // The old song may be told once more, and steps may be left out.
+        assert_eq!(["a", "b", "b", "c"].map(|u| j.step(Some(u))), [Step::OnTheWay, Step::OnTheWay, Step::OnTheWay, Step::OnTheWay]);
+        assert_eq!((j.step(None), j.at), (Step::OnTheWay, 2));
+        assert_eq!(j.step(Some("d")), Step::There);
+        assert_eq!(jump(&["b", "c", "d"]).step(Some("d")), Step::There);
+        assert_eq!(jump(&["b"]).step(Some("x")), Step::Elsewhere);
+        // The same song twice: only the second one is the end.
+        let mut j = jump(&["b", "c", "b"]);
+        assert_eq!([j.step(Some("b")), j.step(Some("c")), j.step(Some("b"))], [Step::OnTheWay, Step::OnTheWay, Step::There]);
+    }
+
+    #[test]
+    fn the_song_that_was_clicked_is_the_first_one() {
+        let all = songs(250);
+        let p = play_of(&all, 7, false);
+        assert_eq!((p.uris.len(), p.uris[0].as_str(), p.at), (100, "7", None));
+        // Spotify deals them, so it has to know the first one, and gets the ones before it too.
+        for (n, from) in [(20, 7), (250, 7), (250, 249), (1, 0), (100, 99)] {
+            let p = play_of(&all[..n], from, true);
+            assert_eq!(p.at.as_deref(), Some(from.to_string().as_str()));
+            assert!(p.uris.contains(&from.to_string()) && p.uris.len() == n.min(100), "{n} {from}");
+        }
+    }
 }

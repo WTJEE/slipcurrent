@@ -47,6 +47,26 @@ pub enum View {
     NowPlaying,
     Spotify,
     SpotifyList(crate::spotify::List),
+    /// All albums saved on Spotify.
+    SpotifyAlbums,
+}
+
+impl View {
+    /// Whether both show the same thing, even if one knows more about it.
+    fn same(&self, other: &View) -> bool {
+        match (self, other) {
+            (View::SpotifyList(a), View::SpotifyList(b)) => a.uri == b.uri,
+            (a, b) => a == b,
+        }
+    }
+}
+
+/// Where the name of an artist or album leads.
+#[derive(Clone)]
+enum Way {
+    Spotify(crate::spotify::List),
+    Artist(Box<Track>),
+    Album(Box<Track>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -212,6 +232,8 @@ pub struct Shell {
     /// Where the background lies in the window.
     stage: Bounds<Pixels>,
     seen: bool,
+    /// Whether other windows leave any of this one to be seen.
+    shown: bool,
     home_scroll: ScrollHandle,
     /// The view around this one, which draws what moves.
     frame: EntityId,
@@ -241,6 +263,10 @@ pub struct Shell {
     sp: views::Sp,
     login_state: Fetch<()>,
     tab: Tab,
+    /// What the search shows: 0 everything, 1 songs, 2 artists, 3 albums.
+    kind: usize,
+    /// The section of a page that is shown in full.
+    whole: Option<&'static str>,
     shelf: Shelf,
     /// Width available to the current page.
     page_w: f32,
@@ -304,6 +330,10 @@ impl Shell {
 
         let (media_tx, media_rx) = unbounded();
         let media = media_controls(window, media_tx);
+        #[cfg(windows)]
+        if let Some(h) = handle(window) {
+            crate::sight::watch(h as isize);
+        }
 
         let search = cx.new(|cx| TextInput::new("What do you want to hear?", false, cx));
         let name = cx.new(|cx| TextInput::new("Playlist name", false, cx));
@@ -414,6 +444,7 @@ impl Shell {
             room: waves::Room::default(),
             window_w: px(0.),
             stage: Bounds::default(),
+            shown: true,
             seen: false,
             home_scroll: ScrollHandle::new(),
             frame,
@@ -437,6 +468,8 @@ impl Shell {
             login_state: Fetch::Idle,
             sp: views::Sp::new(client_id, player_key),
             tab: Tab::Concerts,
+            kind: 0,
+            whole: None,
             shelf: Shelf::Playlists,
             page_w: 600.0,
             side_w: (270.0, 300.0),
@@ -480,7 +513,8 @@ impl Shell {
         .detach();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                // The music does not wait for this loop, only the window does.
+                cx.background_executor().timer(Duration::from_millis(if crate::sight::seen() { 33 } else { 100 })).await;
                 if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
@@ -514,7 +548,10 @@ impl Shell {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
-        let mut changed = false;
+        let shown = crate::sight::seen();
+        // What was left out behind other windows is drawn as soon as it can be seen again.
+        let mut changed = shown && !self.shown;
+        self.shown = shown;
         while let Ok(e) = self.engine.events.try_recv() {
             self.on_engine(e, cx);
             changed = true;
@@ -527,6 +564,7 @@ impl Shell {
             self.on_msg(m, cx);
             changed = true;
         }
+        changed |= self.sp_watch();
         while let Ok(t) = self.downloads.finished.try_recv() {
             self.lib.retain(|x| x.source != t.source);
             self.lib.push(t);
@@ -570,7 +608,7 @@ impl Shell {
             self.update_media();
             changed = true;
         }
-        if self.seen && !self.state.still && !self.sp.front {
+        if shown && self.seen && !self.state.still && !self.sp.front {
             let playing = self.status.playing && !self.status.buffering;
             let rate = self.status.path.as_ref().map_or(48_000, |p| p.rate) as f32;
             let target = if playing { {
@@ -585,13 +623,13 @@ impl Shell {
                 *b += (t - *b) * k;
             }
         }
-        if self.move_waves() {
+        if shown && self.move_waves() {
             // The interface itself stays as it is.
             App::notify(cx, self.frame);
         }
         let progress = (self.status.playing || self.sp.front && self.sp_playing()) && self.ticks.is_multiple_of(6);
         let downloading = self.ticks.is_multiple_of(8) && self.downloads.active() > 0;
-        if changed || progress || downloading {
+        if changed || shown && (progress || downloading) {
             cx.notify();
         }
     }
@@ -1029,7 +1067,7 @@ impl Shell {
     }
 
     fn go(&mut self, v: View, cx: &mut Context<Self>) {
-        if v == self.view {
+        if v.same(&self.view) {
             return;
         }
         let old = std::mem::replace(&mut self.view, v);
@@ -1049,6 +1087,7 @@ impl Shell {
 
     fn entered(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
+        self.whole = None;
         self.visits += 1;
         match self.view.clone() {
             View::Remote(a) => self.open_remote(a),
@@ -1060,6 +1099,35 @@ impl Shell {
             _ => {}
         }
         self.refresh_list(cx);
+    }
+
+    /// Follows the name of an artist or album.
+    fn follow(&mut self, w: Way, cx: &mut Context<Self>) {
+        match w {
+            Way::Spotify(l) => self.go(View::SpotifyList(l), cx),
+            Way::Artist(t) => match [&t.artist, &t.album_artist].into_iter().find(|n| self.artists.iter().any(|a| a.0 == **n)) {
+                Some(n) => self.go(View::Artist(n.clone()), cx),
+                None => self.look_for(&t.artist, &t, cx),
+            },
+            Way::Album(t) => {
+                let key = t.album_key();
+                if self.albums.iter().any(|a| a.key == key) { self.go(View::Album(key), cx) } else { self.look_for(&t.album, &t, cx) }
+            }
+        }
+    }
+
+    /// Searches the place `t` came from.
+    fn look_for(&mut self, q: &str, t: &Track, cx: &mut Context<Self>) {
+        self.search.update(cx, |i, cx| i.set_text(q, cx));
+        self.kind = 0;
+        self.tab = match t.source {
+            Source::Audius { .. } if self.state.show_mp3 => Tab::Online,
+            Source::Server { .. } => Tab::Server,
+            Source::Archive { .. } => Tab::Concerts,
+            Source::Local(_) => Tab::Mine,
+            _ => self.first_tab(),
+        };
+        if self.view == View::Search { self.entered(cx) } else { self.go(View::Search, cx) }
     }
 
     fn first_tab(&self) -> Tab {
@@ -1855,13 +1923,17 @@ fn command_key(m: &Modifiers) -> bool {
     if cfg!(target_os = "macos") { m.platform } else { m.control && !m.alt }
 }
 
-fn media_controls(window: &Window, tx: Sender<MediaControlEvent>) -> Option<MediaControls> {
+/// The window as Windows knows it.
+fn handle(window: &Window) -> Option<*mut std::ffi::c_void> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let hwnd = match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
         _ => None,
-    };
-    let mut m = MediaControls::new(PlatformConfig { display_name: "Slipcurrent", dbus_name: "slipcurrent", hwnd }).ok()?;
+    }
+}
+
+fn media_controls(window: &Window, tx: Sender<MediaControlEvent>) -> Option<MediaControls> {
+    let mut m = MediaControls::new(PlatformConfig { display_name: "Slipcurrent", dbus_name: "slipcurrent", hwnd: handle(window) }).ok()?;
     m.attach(move |e| {
         let _ = tx.send(e);
     })

@@ -193,6 +193,28 @@ fn two_lines(title: String, sub: String, color: Hsla) -> Div {
         .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(sub))
 }
 
+/// A round picture of someone, or their first letter.
+fn portrait(path: Option<String>, name: &str, size_px: f32) -> Div {
+    match path {
+        Some(_) => art(path, name, size_px, size_px / 2.0, true),
+        None => monogram(name, size_px),
+    }
+}
+
+/// Like `two_lines`, with names in the second one that lead somewhere.
+fn title_by(title: String, by: Div, color: Hsla) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(color).child(title))
+        .child(by.text_size(px(12.5)).text_color(ink(SOFT)))
+}
+
+/// Text that is an action of its own, at the end of a heading.
+fn quiet(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div().id(id).flex_none().px(px(10.)).py(px(4.)).rounded_full().cursor_pointer().text_size(px(13.)).text_color(ink(SOFT)).hover(|s| s.bg(ink(0.08)).text_color(ink(TEXT))).child(label)
+}
+
 /// What everything lies on: nearly black, with a breath of blue.
 pub(super) fn ground() -> Hsla {
     rgb(0x0c0d10).into()
@@ -298,8 +320,10 @@ fn playable(pic: Div, size_px: f32, radius: f32, group: &'static str, on: bool, 
 struct NowCard {
     id: String,
     title: String,
-    artist: String,
+    by: Vec<(String, Option<Way>)>,
     album: String,
+    /// Where the album is shown.
+    to: Option<Way>,
     cover: Option<String>,
     key: String,
     liked: bool,
@@ -694,7 +718,10 @@ impl Shell {
                 let n = self.sp.lib.liked as usize;
                 (symbol("heart-on"), "Liked songs".to_string(), if n > 0 { songs(n) } else { "Spotify".into() }, View::SpotifyList(crate::spotify::List::liked()))
             }
-            Item::Sp(l) if l.is_artist() => (monogram(&l.title, 42.), l.title.clone(), "Artist".into(), View::SpotifyList(l)),
+            Item::Sp(l) if l.is_artist() => {
+                let face = self.sp.face(&l);
+                (portrait(self.cover(face.as_deref()), &l.title, 42.), l.title.clone(), "Artist".into(), View::SpotifyList(l))
+            }
             Item::Sp(l) => {
                 let sub = match l.total {
                     _ if l.is_album() => l.owner.clone(),
@@ -724,10 +751,7 @@ impl Shell {
                 (art(self.cover(c.as_deref()), &name, 42., 21., false), name.clone(), songs(n), View::Artist(name))
             }
         };
-        let on = match (&self.view, &to) {
-            (View::SpotifyList(a), View::SpotifyList(b)) => a.uri == b.uri,
-            (a, b) => a == b,
-        };
+        let on = self.view.same(&to);
         let (now, playing) = (self.is_on(&to), if self.sp.front { self.sp_playing() } else { self.status.playing });
         let round = if matches!(to, View::Artist(_)) || matches!(&to, View::SpotifyList(l) if l.is_artist()) { 21.0 } else { 8.0 };
         let (start, eyed) = (to.clone(), if let View::SpotifyList(l) = &to { Some(l.clone()) } else { None });
@@ -800,6 +824,37 @@ impl Shell {
         self.from = Some(v.clone());
     }
 
+    // ---- names that lead somewhere ---------------------------------------
+
+    /// Names side by side. Each goes to its page and leaves the row it lies in alone.
+    fn names(&self, tag: &'static str, all: Vec<(String, Option<Way>)>, cx: &mut Cx) -> Div {
+        const MOST: usize = 4;
+        let n = all.len();
+        div().flex().min_w_0().overflow_hidden().children(all.into_iter().take(MOST).enumerate().map(|(i, (name, to))| {
+            let end = if i + 1 == n { "" } else if i + 1 == MOST { "…" } else { "," };
+            let d = div().id((tag, i)).min_w_0().truncate().child(name);
+            // The first name stays whole for as long as it fits.
+            div().flex().min_w_0().max_w_full().when(i == 0, |d| d.flex_none()).mr(px(if i + 1 < n { 4. } else { 0. })).child(match to {
+                Some(to) => d.cursor_pointer().hover(|s| s.underline().text_color(ink(TEXT))).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.follow(to.clone(), cx)
+                })),
+                None => d,
+            }).when(!end.is_empty(), |d| d.child(div().flex_none().child(end)))
+        }))
+    }
+
+    fn artist_of(t: &Track) -> Vec<(String, Option<Way>)> {
+        vec![(t.artist.clone(), Some(Way::Artist(Box::new(t.clone()))).filter(|_| t.artist != "Unknown artist"))]
+    }
+
+    fn album_of(&self, t: &Track) -> Option<Way> {
+        let key = t.album_key();
+        // Audius puts the genre there if a song is on no album.
+        let known = matches!(t.source, Source::Server { .. }) || self.albums.iter().any(|a| a.key == key);
+        (known && !t.album.is_empty()).then(|| Way::Album(Box::new(t.clone())))
+    }
+
     // ---- track rows ------------------------------------------------------
 
     fn state_mark(&self, t: &Track, cx: &mut Cx) -> AnyElement {
@@ -830,7 +885,8 @@ impl Shell {
         let cover = self.cover(t.cover.as_deref());
         let liked = self.is_liked(&t.id);
         let (t1, t2, t3) = (t.clone(), t.clone(), t.clone());
-        let album = t.album.clone();
+        let by = self.names("by", Self::artist_of(t), cx).text_size(px(12.5)).text_color(ink(SOFT));
+        let album = self.names("on", vec![(t.album.clone(), self.album_of(t))], cx);
         // A finished or running download stays in view, the button for starting one does not.
         let quiet = t.can_download() && self.downloaded(t).is_none() && !matches!(self.downloads.state(&t.id), Some(JobState::Waiting | JobState::Running(_)));
         let mark = self.state_mark(t, cx);
@@ -882,9 +938,9 @@ impl Shell {
                             .text_color(if current { accent } else { ink(TEXT) })
                             .child(t.title.clone()),
                     )
-                    .child(div().truncate().text_size(px(12.5)).text_color(ink(SOFT)).child(t.artist.clone())),
+                    .child(by),
             )
-            .when(!numbered && self.page_w > 780.0, |d| d.child(div().w(relative(0.26)).truncate().text_size(px(13.)).text_color(ink(SOFT)).child(album)))
+            .when(!numbered && self.page_w > 780.0, |d| d.child(div().w(relative(0.26)).min_w_0().text_size(px(13.)).text_color(ink(SOFT)).child(album)))
             .when(self.page_w > 560.0, |d| {
                 d.child(div().w(px(86.)).flex_none().truncate().text_size(px(12.)).text_color(ink(FAINT)).child(if t.lossless() { t.quality() } else { String::new() }))
             })
@@ -973,6 +1029,17 @@ impl Shell {
         (n as usize, ((self.page_w - GAP * (n - 1.0)) / n).floor())
     }
 
+    /// Of the picture at the top of an artist's page.
+    fn portrait_size(&self) -> f32 {
+        if self.page_w < 520.0 { 104.0 } else { 148.0 }
+    }
+
+    /// Like `fit`, for portraits, which are smaller.
+    fn fit_faces(&self) -> (usize, f32) {
+        let n = ((self.page_w + GAP) / (118.0 + GAP)).floor().max(2.0);
+        (n as usize, ((self.page_w - GAP * (n - 1.0)) / n).floor())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn card(&mut self, id: (&'static str, usize), cover: Option<&str>, key: &str, title: &str, sub: &str, on: bool, cx: &mut Cx, f: impl Fn(&mut Shell, &mut Cx) + 'static) -> Stateful<Div> {
         let cover = self.cover(cover);
@@ -1018,6 +1085,25 @@ impl Shell {
 
     fn row_of(cards: Vec<Stateful<Div>>) -> Div {
         div().flex().flex_none().flex_wrap().gap_x(px(GAP)).gap_y(px(20.)).children(cards)
+    }
+
+    /// Someone's picture with their name below.
+    fn face(&mut self, id: (&'static str, usize), cover: Option<&str>, name: &str, sub: &str, to: View, cx: &mut Cx) -> Stateful<Div> {
+        let (cover, w) = (self.cover(cover), self.fit_faces().1);
+        let pic = (w - 18.0).min(124.0).round();
+        div()
+            .id(id)
+            .w(px(w))
+            .flex_none()
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.86))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(portrait(cover, name, pic))
+            .child(div().mt(px(12.)).max_w_full().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
+            .child(div().text_size(px(12.5)).text_color(ink(SOFT)).child(sub.to_string()))
+            .on_click(cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)))
     }
 
     fn album_cards(&mut self, tag: &'static str, ix: Vec<usize>, cx: &mut Cx) -> Div {
@@ -1079,12 +1165,13 @@ impl Shell {
             }
             View::Popular => self.popular_page(cx),
             View::Playlist(id) => self.playlist_page(id, cx),
-            View::Artist(a) => self.list_page(&a, "No songs in your library.", cx),
+            View::Artist(a) => self.artist_page(&a, cx),
             View::Album(k) => {
                 let Some(a) = self.albums.iter().find(|a| a.key == k).cloned() else {
                     return note("This album is no longer in your library.").into_any_element();
                 };
-                self.album_page(&a.title, &a.artist, a.year, a.cover.as_deref(), &a.key, None, cx)
+                let by = View::Artist(a.artist.clone());
+                self.album_page(&a.title, &a.artist, Some(by), a.year, a.cover.as_deref(), &a.key, None, cx)
             }
             View::Remote(a) => {
                 let status = match &self.remote {
@@ -1092,13 +1179,14 @@ impl Shell {
                     Fetch::Failed(e) => Some(e.clone()),
                     Fetch::Ready(_) => None,
                 };
-                self.album_page(&a.title, &a.artist, a.year, a.cover.as_deref(), &a.id, status, cx)
+                self.album_page(&a.title, &a.artist, None, a.year, a.cover.as_deref(), &a.id, status, cx)
             }
             View::Downloads => self.downloads_page(cx),
             View::Sound => self.sound_page(cx),
             View::Settings => self.settings_page(cx),
             View::Spotify => self.sp_page(cx),
             View::SpotifyList(l) => self.sp_list_page(l, cx),
+            View::SpotifyAlbums => self.sp_albums_page(cx),
             View::NowPlaying => div().into_any_element(),
         }
     }
@@ -1119,7 +1207,7 @@ impl Shell {
     fn shelf_head(title: &'static str, id: &'static str) -> (Div, Stateful<Div>) {
         (
             div().flex().flex_none().items_center().justify_between().child(section(title)),
-            div().id(id).px(px(10.)).py(px(4.)).rounded_full().cursor_pointer().text_size(px(13.)).text_color(ink(SOFT)).hover(|s| s.bg(ink(0.08)).text_color(ink(TEXT))).child("Show all"),
+            quiet(id, "Show all"),
         )
     }
 
@@ -1338,6 +1426,14 @@ impl Shell {
             this.run_search(cx);
             this.refresh_list(cx);
         }));
+        // Only these know artists and albums apart from songs.
+        let sorts = matches!(self.tab, Tab::Spotify | Tab::Mine) && !empty;
+        let kinds = Self::choices().children(["All", "Songs", "Artists", "Albums"].into_iter().enumerate().map(|(i, label)| {
+            Self::segment(("kind", i), label, self.kind == i).on_click(cx.listener(move |this, _, _, cx| {
+                this.kind = i;
+                cx.notify();
+            }))
+        }));
         let body = match self.tab {
             Tab::Online => match &self.online {
                 Fetch::Failed(e) => self.retry("re-search", &e.clone(), cx, |s, cx| s.run_search(cx)).into_any_element(),
@@ -1347,8 +1443,7 @@ impl Shell {
             },
             Tab::Spotify => self.sp_results(cx),
             Tab::Mine if empty => note("Start typing to search your files.").into_any_element(),
-            Tab::Mine if self.list.is_empty() => note("No results in your files.").into_any_element(),
-            Tab::Mine => self.track_list(false, cx),
+            Tab::Mine => self.own_results(cx),
             Tab::Concerts => match std::mem::replace(&mut self.archive, Fetch::Idle) {
                 Fetch::Ready(l) => {
                     let el = Self::scroll("archive")
@@ -1411,7 +1506,98 @@ impl Shell {
                     .into_any_element(),
             },
         };
-        div().flex_1().min_h_0().flex().flex_col().gap(px(18.)).child(head).child(body).into_any_element()
+        div().flex_1().min_h_0().flex().flex_col().gap(px(18.)).child(head).when(sorts, |d| d.child(kinds)).child(body).into_any_element()
+    }
+
+    /// The first songs of the list on screen. "Show all" turns them into the whole list.
+    fn first_songs(&mut self, title: &'static str, n: usize, cx: &mut Cx, all: impl Fn(&mut Shell) + 'static) -> Div {
+        let list = self.list.clone();
+        let rows: Vec<_> = list.iter().take(n).enumerate().map(|(i, t)| self.track_row(i, t, false, cx)).collect();
+        let (head, more) = Self::shelf_head(title, "all-songs");
+        let head = head.when(list.len() > n, |d| {
+            d.child(more.on_click(cx.listener(move |this, _, _, cx| {
+                all(this);
+                cx.notify();
+            })))
+        });
+        div().flex().flex_col().flex_none().gap(px(8.)).child(head).child(div().children(rows))
+    }
+
+    /// Artists, albums and songs among the user's own files.
+    fn own_results(&mut self, cx: &mut Cx) -> AnyElement {
+        let words: Vec<String> = fold(self.search.read(cx).text()).split_whitespace().map(String::from).collect();
+        let hit = |s: &str| {
+            let s = fold(s);
+            words.iter().all(|w| s.contains(w.as_str()))
+        };
+        let (n, all) = (self.fit().0, self.kind);
+        let artists: Vec<_> = self.artists.iter().filter(|a| hit(&a.0)).take(if all == 2 { 200 } else { self.fit_faces().0 }).cloned().collect();
+        let albums: Vec<usize> = (0..self.albums.len()).filter(|i| hit(&format!("{} {}", self.albums[*i].title, self.albums[*i].artist))).take(if all == 3 { 200 } else { n }).collect();
+        let nothing = match all {
+            0 => self.list.is_empty() && artists.is_empty() && albums.is_empty(),
+            1 => self.list.is_empty(),
+            2 => artists.is_empty(),
+            _ => albums.is_empty(),
+        };
+        if nothing {
+            return note("No results in your files.").into_any_element();
+        }
+        if all == 1 {
+            return self.track_list(false, cx);
+        }
+        let mut page = Self::scroll("own");
+        if matches!(all, 0 | 2) && !artists.is_empty() {
+            let cards = artists.into_iter().enumerate().map(|(i, (name, n, c))| self.face(("own-ar", i), c.as_deref(), &name, &songs(n), View::Artist(name.clone()), cx)).collect();
+            page = page.child(div().flex().flex_col().flex_none().gap(px(14.)).child(section("Artists")).child(Self::row_of(cards)));
+        }
+        if matches!(all, 0 | 3) && !albums.is_empty() {
+            let cards = self.album_cards("own-al", albums, cx);
+            page = page.child(div().flex().flex_col().flex_none().gap(px(14.)).child(section("Albums")).child(cards));
+        }
+        if all == 0 && !self.list.is_empty() {
+            page = page.child(self.first_songs("Songs", 8, cx, |s| s.kind = 1));
+        }
+        page.into_any_element()
+    }
+
+    /// Everything the library has by someone.
+    fn artist_page(&mut self, name: &str, cx: &mut Cx) -> AnyElement {
+        let cover = self.artists.iter().find(|a| a.0 == name).and_then(|a| a.2.clone()).or_else(|| self.list.iter().find_map(|t| t.cover.clone()));
+        let cover = self.cover(cover.as_deref());
+        let keys: HashSet<String> = self.list.iter().map(|t| t.album_key()).collect();
+        let mut albums: Vec<usize> = (0..self.albums.len()).filter(|i| keys.contains(&self.albums[*i].key)).collect();
+        albums.sort_by_key(|i| std::cmp::Reverse(self.albums[*i].year));
+        let facts = match (self.list.len(), albums.len()) {
+            (0, _) => "No songs in your library.".to_string(),
+            (n, 1) => format!("{}, 1 album", songs(n)),
+            (n, a) => format!("{}, {a} albums", songs(n)),
+        };
+        let head = div().flex().flex_none().items_center().gap(px(24.)).child(portrait(cover, name, self.portrait_size())).child(
+            div().flex_1().min_w_0().flex().flex_col().gap(px(12.)).child(div().child(note("Artist")).child(heading(name.to_string())).child(note(facts))).when(!self.list.is_empty(), |d| d.child(self.list_actions(cx))),
+        );
+        if self.whole.is_some() {
+            let less = quiet("less", "Show less").on_click(cx.listener(|this, _, _, cx| {
+                this.whole = None;
+                cx.notify();
+            }));
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(head)
+                .child(div().flex().flex_none().items_center().justify_between().child(section("Songs")).child(less))
+                .child(self.track_list(false, cx))
+                .into_any_element();
+        }
+        let mut page = Self::scroll("artist").child(head);
+        if !self.list.is_empty() {
+            let cards = self.album_cards("by-al", albums, cx);
+            page = page.child(div().flex().flex_col().flex_none().gap(px(14.)).child(section("Albums")).child(cards));
+            page = page.child(self.first_songs("Songs", 8, cx, |s| s.whole = Some("songs")));
+        }
+        page.into_any_element()
     }
 
 
@@ -1440,16 +1626,25 @@ impl Shell {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn album_page(&mut self, title: &str, artist: &str, year: Option<u32>, cover: Option<&str>, key: &str, status: Option<String>, cx: &mut Cx) -> AnyElement {
+    fn album_page(&mut self, title: &str, artist: &str, by: Option<View>, year: Option<u32>, cover: Option<&str>, key: &str, status: Option<String>, cx: &mut Cx) -> AnyElement {
         let cover = self.cover(cover);
         let secs: f64 = self.list.iter().map(|t| t.secs).sum();
-        let mut facts = vec![artist.to_string()];
-        facts.extend(year.map(|y| y.to_string()));
+        let mut facts: Vec<String> = year.map(|y| y.to_string()).into_iter().collect();
         if !self.list.is_empty() {
             facts.push(songs(self.list.len()));
             facts.push(clock(secs));
         }
         let loaded = status.is_none();
+        // The artist of a recording from elsewhere is looked up where it came from.
+        let first = self.list.first().cloned();
+        let who = div().id("album-by").min_w_0().truncate().text_color(ink(TEXT)).font_weight(FontWeight::MEDIUM).child(artist.to_string()).when(by.is_some() || first.is_some(), |d| {
+            d.cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(move |this, _, _, cx| match (&by, &first) {
+                (Some(v), _) => this.go(v.clone(), cx),
+                (None, Some(t)) => this.follow(Way::Artist(Box::new(t.clone())), cx),
+                _ => {}
+            }))
+        });
+        let facts = facts.into_iter().map(|f| format!("  ·  {f}")).collect::<String>();
         div()
             .flex_1()
             .min_h_0()
@@ -1471,7 +1666,7 @@ impl Shell {
                             .flex_col()
                             .gap(px(8.))
                             .child(div().text_size(px(34.)).line_height(px(42.)).font_weight(FontWeight::BOLD).text_color(ink(TEXT)).line_clamp(2).child(title.to_string()))
-                            .child(note(facts.join(" · ")))
+                            .child(note("").flex().min_w_0().child(who).child(div().flex_none().child(facts)))
                             .when(loaded, |d| d.child(self.list_actions(cx).mt(px(4.)))),
                     ),
             )
@@ -2354,7 +2549,7 @@ impl Shell {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().truncate().text_size(px(17.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).text_color(ink(TEXT)).child(c.title))
-                                .child(div().truncate().text_size(px(13.)).text_color(ink(SOFT)).child(c.artist)),
+                                .child(self.names("tile-by", c.by, cx).text_size(px(13.)).text_color(ink(SOFT))),
                         )
                         .child(self.like_btn("tile-like", c.liked, 19., cx)),
                 )
@@ -2399,6 +2594,7 @@ impl Shell {
         let now = ix == self.state.queue_pos;
         let accent = self.accent();
         let cover = self.cover(t.cover.as_deref());
+        let by = self.names("q-by", Self::artist_of(&t), cx).text_size(px(12.)).text_color(ink(SOFT));
         let menu = t.clone();
         Some(
             div()
@@ -2425,7 +2621,7 @@ impl Shell {
                         .flex_1()
                         .min_w_0()
                         .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(if now { accent } else { ink(TEXT) }).child(t.title.clone()))
-                        .child(div().truncate().text_size(px(12.)).text_color(ink(SOFT)).child(t.artist.clone())),
+                        .child(by),
                 )
                 .child(
                     div()
@@ -2665,10 +2861,10 @@ impl Shell {
     fn now_card(&mut self) -> Option<NowCard> {
         if self.sp.front {
             let (s, liked) = self.sp.song()?;
-            return Some(NowCard { cover: self.cover(s.cover.as_deref()), id: s.uri, title: s.title, artist: s.artist, key: s.album.clone(), album: s.album, liked });
+            return Some(NowCard { by: Self::sp_by(&s.by, &s.artist), to: crate::spotify::List::album_of(&s).map(Way::Spotify), cover: self.cover(s.cover.as_deref()), id: s.uri, title: s.title, key: s.album.clone(), album: s.album, liked });
         }
         let t = self.current.clone()?;
-        Some(NowCard { cover: self.cover(t.cover.as_deref()), liked: self.is_liked(&t.id), key: t.album_key(), id: t.id, title: t.title, artist: t.artist, album: t.album })
+        Some(NowCard { by: Self::artist_of(&t), to: self.album_of(&t), cover: self.cover(t.cover.as_deref()), liked: self.is_liked(&t.id), key: t.album_key(), id: t.id, title: t.title, album: t.album })
     }
 
     fn like_btn(&self, id: &'static str, liked: bool, size_px: f32, cx: &mut Cx) -> Stateful<Div> {
@@ -2727,7 +2923,7 @@ impl Shell {
         let sp = self.sp.front;
         let left = match self.now_card() {
             Some(c) => {
-                let text = two_lines(c.title, c.artist, ink(TEXT)).relative().max_w(px(if wide { 210. } else { 120. }));
+                let text = title_by(c.title, self.names("now-by", c.by, cx), ink(TEXT)).relative().max_w(px(if wide { 210. } else { 120. }));
                 div()
                     .flex()
                     .items_center()
@@ -2740,8 +2936,7 @@ impl Shell {
                             .items_center()
                             .gap(px(13.))
                             .cursor_pointer()
-                            .tooltip(tip("Open the player"))
-                            .child(art(c.cover, &c.key, 52., if sp { 4. } else { 8. }, false))
+                            .child(div().id("now-art").tooltip(tip("Open the player")).child(art(c.cover, &c.key, 52., if sp { 4. } else { 8. }, false)))
                             .child(arrive(text, SharedString::from(format!("song-{}", c.id)), 380, 6.))
                             .on_click(cx.listener(|this, _, _, cx| this.go(View::NowPlaying, cx))),
                     )
@@ -2798,7 +2993,10 @@ impl Shell {
         let (a, b) = self.times();
         let playing = if sp { self.sp_playing() } else { self.status.playing };
         let side = (height - 340.0).min(width * 0.42).clamp(220.0, 620.0);
-        let facts = if c.album.is_empty() || c.album == c.title { c.artist.clone() } else { format!("{}  ·  {}", c.artist, c.album) };
+        let mut facts = div().flex().min_w_0().overflow_hidden().text_size(px(15.)).line_height(px(22.)).text_color(ink(0.72)).child(self.names("np-by", c.by.clone(), cx));
+        if !c.album.is_empty() && c.album != c.title {
+            facts = facts.child(div().flex_none().mx(px(8.)).child("·")).child(self.names("np-on", vec![(c.album.clone(), c.to.clone())], cx));
+        }
         let track = self.current.clone().filter(|_| !sp);
         let get = track.as_ref().filter(|t| t.can_download() && self.downloaded(t).is_none()).cloned();
         let key = SharedString::from(format!("stage-{}", c.id));
@@ -2822,7 +3020,7 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .child(div().text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::BOLD).text_color(white()).truncate().child(c.title.clone()))
-            .child(div().text_size(px(15.)).line_height(px(22.)).text_color(ink(0.72)).truncate().child(facts));
+            .child(facts);
         let time = |s: String| div().flex_none().child(s);
         let player = div()
             .w(px((side / waves::HALO).max(380.0)))
@@ -2926,11 +3124,11 @@ impl Shell {
             let c = t.clone();
             items.push(item("download", "Download".into(), Box::new(move |s, _, cx| s.download(vec![c.clone()], cx)), cx));
         }
-        let key = t.album_key();
-        if self.albums.iter().any(|a| a.key == key) {
-            items.push(item("albums", "Go to album".into(), Box::new(move |s, _, cx| s.go(View::Album(key.clone()), cx)), cx));
-            let a = t.album_artist.clone();
-            items.push(item("artists", "Go to artist".into(), Box::new(move |s, _, cx| s.go(View::Artist(a.clone()), cx)), cx));
+        if let Some(to) = self.album_of(&t) {
+            items.push(item("albums", "Go to album".into(), Box::new(move |s, _, cx| s.follow(to.clone(), cx)), cx));
+        }
+        if let Some((_, Some(to))) = Self::artist_of(&t).pop() {
+            items.push(item("artists", "Go to artist".into(), Box::new(move |s, _, cx| s.follow(to.clone(), cx)), cx));
         }
         if let Source::Local(p) = &t.source {
             let p = p.clone();

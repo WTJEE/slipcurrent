@@ -27,7 +27,7 @@ Download the newest version from [Releases](https://github.com/WTJEE/slipcurrent
 - **Your files**: choose a folder in Settings, or drop one on the window.
 - **Your server**: Navidrome, Gonic and other Subsonic-compatible servers.
 - **Audius**: popular songs and search on an open platform for independent artists. Streams are 320 kbps MP3. You can download a song only if its artist allows it.
-- **Spotify**: your playlists, liked songs and search. Songs play inside Slipcurrent through [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own background player, so the Spotify app stays closed. Nothing is downloaded for offline use.
+- **Spotify**: your playlists and liked songs, search for songs, artists and albums, and a page for every artist with their songs, albums and singles. Songs play inside Slipcurrent through [Soloist](https://developer.spotify.com/documentation/soloist), Spotify's own background player, so the Spotify app stays closed. Nothing is downloaded for offline use.
 
 Audius only has MP3, so it's hidden until you turn it on in Settings.
 
@@ -66,9 +66,9 @@ No player can improve on a lossless file. What it can do is leave it untouched, 
 
 ## Everyday things
 
-Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type. Point at something and it starts loading, so it plays the moment you click. The side panels can be dragged wider or narrower.
+Click the name of an artist or an album, wherever it stands, to open its page. Playlists, liked songs, a queue you can edit, shuffle and repeat, synced lyrics from `.lrc` files or tags, a sleep timer, media keys, and search that shows your own files as you type. Point at something and it starts loading, so it plays the moment you click. The side panels can be dragged wider or narrower.
 
-Michelangelo's David, made of 110,000 points of light, sways on the Home page and trembles with the bass. Waves of the same points fill the player bar. In the full player a ring of light surrounds the cover, and strands of light wind around it towards the line being sung. They are blue, or take the colours of the cover if you choose so in Settings. They rest when the music does, and you can turn them off in Settings.
+Michelangelo's David, made of 110,000 points of light, sways on the Home page and trembles with the bass. Waves of the same points fill the player bar. In the full player a ring of light surrounds the cover, and strands of light wind around it towards the line being sung. They are blue, or take the colours of the cover if you choose so in Settings. They rest when the music does, and you can turn them off in Settings. On Windows, nothing is drawn while other windows cover the player or it is minimized. The music goes on.
 
 On a Mac, use ⌘ instead of Ctrl.
 
@@ -98,6 +98,7 @@ Run the tests with `cargo test --release`. Add `-- --include-ignored` to include
 ## Credits
 
 - The head is made from a [3D scan of a cast of Michelangelo's David](https://commons.wikimedia.org/wiki/File:Michelangelo_Buonarroti,_Hoved_fra_statuen_af_David,_,_KAS2232,_Statens_Museum_for_Kunst,_3D_model.stl) (KAS2232) by Statens Museum for Kunst, Copenhagen, in the public domain. `tools/head` holds the scripts that turn it into points.
+- `vendor` holds the part of GPUI that shows windows on Windows, with a small change, so that it rests while nothing moves ([Apache-2.0](vendor/gpui_platform_windows/LICENSE-APACHE)).
 - Text input in `src/ui/input.rs` is based on GPUI's `input` example, by Zed Industries ([Apache-2.0](licenses/GPUI-LICENSE-APACHE.txt)).
 - The interface uses [Inter](https://github.com/rsms/inter), cut to static weights ([SIL Open Font License](assets/fonts/Inter-LICENSE.txt)).
 - The albums in the screenshots are made up.

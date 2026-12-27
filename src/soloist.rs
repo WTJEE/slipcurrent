@@ -5,7 +5,7 @@
 
 use crate::model::Repeat;
 use crate::paths;
-use crate::spotify::{COVER, MOCK, Song};
+use crate::spotify::{COVER, MOCK, Song, Who, names};
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -32,6 +32,9 @@ pub const KEY_PAGE: &str = "https://developer.spotify.com/dashboard/soloist";
 /// Builds stop working 90 days after they were made, so they are replaced well before that.
 const MAX_AGE: Duration = Duration::from_secs(21 * 24 * 3600);
 const EXPIRED: i32 = 10;
+/// Soloist tells by itself what the next ten songs are. More have to be asked for.
+const TOLD: usize = 10;
+const ASKED: usize = 50;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stage {
@@ -443,6 +446,12 @@ fn follow(child: &mut Child, setup: &mut Setup, cmds: &Receiver<Cmd>, tell: &dyn
                     for e in state.take(&v, unix_ms()) {
                         tell(e);
                     }
+                    if std::mem::take(&mut state.ask) {
+                        let m = json!({ "type": "command", "command": "get_queue", "limit": ASKED });
+                        if ws.send(Message::text(m.to_string())).is_err() {
+                            return End::Exited(None);
+                        }
+                    }
                 }
             }
             Ok(_) => {}
@@ -484,9 +493,43 @@ fn unix_ms() -> f64 {
 struct State {
     paired: Option<bool>,
     now: Now,
+    /// What comes next, in the order in which it will play.
+    queue: Vec<Song>,
+    /// The first songs that were told last.
+    told: Vec<String>,
+    /// The queue has to be asked for again.
+    ask: bool,
+}
+
+/// A short message about the queue does not make a longer one forgotten that says the same.
+fn joined(old: &[Song], new: Vec<Song>) -> Vec<Song> {
+    if new.len() != TOLD {
+        return new;
+    }
+    let same = |k: &usize| old[*k..].iter().zip(&new).all(|(a, b)| a.uri == b.uri);
+    match (0..old.len().saturating_sub(TOLD)).find(same) {
+        Some(k) => old[k..].to_vec(),
+        None => new,
+    }
 }
 
 impl State {
+    /// Takes the song that plays. One that was waiting for its turn waits no longer.
+    fn begins(&mut self, s: Option<Song>) -> Option<Event> {
+        let uri = |s: &Option<Song>| s.as_ref().map(|s| s.uri.clone());
+        let other = uri(&self.now.song) != uri(&s);
+        self.now.song = s;
+        if !other {
+            return None;
+        }
+        self.ask = self.now.song.is_some();
+        if self.queue.first().map(|q| q.uri.clone()) != uri(&self.now.song) || self.queue.is_empty() {
+            return None;
+        }
+        self.queue.remove(0);
+        Some(Event::Queue(self.queue.clone()))
+    }
+
     fn position(&mut self, p: &Value, unix: f64) {
         let Some(at) = p["position_ms"].as_f64() else { return };
         let speed = p["speed"].as_f64().unwrap_or(0.0);
@@ -513,6 +556,7 @@ impl State {
     }
 
     fn take(&mut self, v: &Value, unix: f64) -> Vec<Event> {
+        let mut also = None;
         match v["type"].as_str().unwrap_or_default() {
             "auth_state" => {
                 let on = v["logged_in"].as_bool() == Some(true);
@@ -523,7 +567,7 @@ impl State {
                 return vec![Event::Stage(if on { Stage::Ready } else { Stage::Pairing })];
             }
             "playback_state" => {
-                self.now.song = song(&v["item"]);
+                also = self.begins(song(&v["item"]));
                 self.status(&v["status"]);
                 self.position(&v["position"], unix);
                 self.now.active = v["is_active"].as_bool().unwrap_or(self.now.active);
@@ -536,20 +580,29 @@ impl State {
                 }
             }
             "track_changed" => {
-                self.now.song = song(&v["item"]);
+                also = self.begins(song(&v["item"]));
                 self.now.position = 0.0;
             }
-            "options_changed" => self.options(&v["options"]),
+            "options_changed" => {
+                self.options(&v["options"]);
+                self.ask = true;
+            }
             "playback_changed" => self.status(&v["status"]),
             "position_sync" => self.position(&v["position"], unix),
             "device_changed" => self.now.active = v["is_active"].as_bool() == Some(true),
             "queue_changed" => {
-                return vec![Event::Queue(v["upcoming"].as_array().into_iter().flatten().filter_map(|e| song(&e["item"])).collect())];
+                let new: Vec<Song> = v["upcoming"].as_array().into_iter().flatten().filter_map(|e| song(&e["item"])).collect();
+                let told: Vec<String> = new.iter().take(TOLD).map(|s| s.uri.clone()).collect();
+                // The answer begins with the same songs, so it is not asked for twice.
+                self.ask |= told != self.told && new.len() == TOLD;
+                self.told = told;
+                self.queue = joined(&self.queue, new);
+                return vec![Event::Queue(self.queue.clone())];
             }
             "error" => return vec![Event::Error(format!("Spotify: {}", v["message"].as_str().unwrap_or("something went wrong")))],
             _ => return vec![],
         }
-        vec![Event::Now(self.now.clone())]
+        also.into_iter().chain([Event::Now(self.now.clone())]).collect()
     }
 }
 
@@ -572,7 +625,16 @@ fn name(entity: &Value) -> Option<String> {
 fn song(e: &Value) -> Option<Song> {
     let uri = e["uri"].as_str().filter(|u| !u.is_empty())?;
     let d = &e["decorations"];
-    let artists: Vec<_> = d["creators"].as_array().into_iter().flatten().filter_map(|c| name(&c["entity"]).or_else(|| name(c))).collect();
+    let link = |v: &Value| v["uri"].as_str().unwrap_or_default().to_string();
+    let by: Vec<Who> = d["creators"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let e = if name(&c["entity"]).is_some() { &c["entity"] } else { c };
+            Some(Who { name: name(e)?, uri: link(e) })
+        })
+        .collect();
     let covers = d["visual_identity"]["cover"].as_array();
     let cover = ["default", "large", "xlarge", "small"]
         .iter()
@@ -586,8 +648,10 @@ fn song(e: &Value) -> Option<Song> {
             _ => "https://open.spotify.com".into(),
         },
         title: name(e).unwrap_or_default(),
-        artist: artists.join(", "),
+        artist: names(&by),
+        by,
         album: name(&d["parent"]["entity"]).unwrap_or_default(),
+        album_uri: link(&d["parent"]["entity"]),
         cover: cover.map(|u| format!("{COVER}{u}")),
         secs: d["playback"]["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0,
     })
@@ -602,7 +666,7 @@ mod tests {
             "identity":{"name":"Song"},
             "visual_identity":{"cover":[{"url":"https://i/s","size":"small"},{"url":"https://i/d","size":"default"}]},
             "parent":{"entity":{"uri":"spotify:album:1","decorations":{"identity":{"name":"Album"}}}},
-            "creators":[{"entity":{"decorations":{"identity":{"name":"A"}}}},{"entity":{"decorations":{"identity":{"name":"B"}}}}],
+            "creators":[{"entity":{"uri":"spotify:artist:1","decorations":{"identity":{"name":"A"}}}},{"entity":{"decorations":{"identity":{"name":"B"}}}}],
             "playback":{"duration_ms":200000}}})
     }
 
@@ -614,6 +678,7 @@ mod tests {
         let Some(Event::Now(n)) = s.take(&v, 3000.0).pop() else { panic!() };
         let t = n.song.unwrap();
         assert_eq!((t.title.as_str(), t.artist.as_str(), t.album.as_str(), t.secs), ("Song", "A, B", "Album", 200.0));
+        assert_eq!((t.by[0].uri.as_str(), t.by[1].uri.as_str(), t.album_uri.as_str()), ("spotify:artist:1", "", "spotify:album:1"));
         assert_eq!((t.cover.as_deref(), t.url.as_str()), (Some("spotify-cover:https://i/d"), "https://open.spotify.com/track/7"));
         assert_eq!((n.playing, n.position, n.active, n.can_next, n.can_prev, n.can_seek), (true, 47.0, true, true, false, true));
         assert_eq!((n.quality.as_str(), n.lossless), ("Lossless 24-bit", true));
@@ -628,6 +693,29 @@ mod tests {
         assert_eq!(names(Repeat::One), ["set_repeat_context false", "set_repeat_track true"]);
         assert_eq!(names(Repeat::All), ["set_repeat_track false", "set_repeat_context true"]);
         assert_eq!(names(Repeat::Off), ["set_repeat_track false", "set_repeat_context false"]);
+    }
+
+    #[test]
+    fn the_queue_keeps_its_order() {
+        let list = |r: std::ops::Range<u32>| json!({"type":"queue_changed","upcoming": r.map(|i| json!({"uid":i.to_string(),"source":"context","item":{"uri":format!("spotify:track:{i}")}})).collect::<Vec<_>>()});
+        let mut s = State::default();
+        let mut hear = |v: Value| {
+            let got: Vec<_> = s.take(&v, 0.0).into_iter().filter_map(|e| if let Event::Queue(q) = e { Some(q.iter().map(|s| s.uri[14..].parse::<u32>().unwrap()).collect::<Vec<_>>()) } else { None }).collect();
+            (got, std::mem::take(&mut s.ask))
+        };
+        // Ten are told, so there may be more. The answer has them and is not followed by another question.
+        assert_eq!(hear(list(1..11)), (vec![(1..11).collect()], true));
+        assert_eq!(hear(list(1..51)), (vec![(1..51).collect()], false));
+        // The first one begins: it is taken off at once, and the short list that follows cuts nothing off.
+        assert_eq!(hear(json!({"type":"track_changed","item":{"uri":"spotify:track:1"}})), (vec![(2..51).collect()], true));
+        assert_eq!(hear(list(2..12)), (vec![(2..51).collect()], true));
+        assert_eq!(hear(list(2..52)), (vec![(2..52).collect()], false));
+        // Another order replaces everything, and the end of a list is short.
+        assert_eq!(hear(list(60..70)), (vec![(60..70).collect()], true));
+        assert_eq!(hear(list(60..70)), (vec![(60..70).collect()], false));
+        assert_eq!(hear(list(68..70)), (vec![vec![68, 69]], false));
+        // Shuffle was turned on.
+        assert!(hear(json!({"type":"options_changed","options":{"shuffle":true}})).1);
     }
 
     #[test]
